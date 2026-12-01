@@ -1,6 +1,6 @@
 [package]
 name = "rustyremote"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Gerenciador de conexões RDP e SSH em abas, feito em Rust + egui"
 
@@ -20,6 +20,7 @@ raw-window-handle = "0.6"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+velopack = "1.2.161"
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # Small, fast distributable: the debug build carries no optimisation and full debug info.

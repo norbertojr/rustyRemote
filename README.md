@@ -13,7 +13,8 @@ Gerenciador de conexões remotas para Windows, no estilo do mRemoteNG, feito em 
 
 ## Instalar
 
-Baixe o `rustyRemote.exe` da [última release](../../releases/latest) e execute. Não precisa instalar.
+Baixe o `rustyRemote-win-Setup.exe` da [última release](../../releases/latest) e execute. O app instala em `%LocalAppData%
+ustyRemote`, cria atalho e se atualiza sozinho.
 
 As conexões ficam em `%APPDATA%\rustyRemote\connections.json`.
 
@@ -27,8 +28,12 @@ O executável sai em `target\release\rustyRemote.exe`.
 
 ## Publicar uma versão
 
+Requer o [vpk](https://docs.velopack.io) (`dotnet tool install -g vpk`).
+
 1. Suba `version` no `Cargo.toml`.
 2. `cargo build --release`
-3. `gh release create vX.Y.Z target/release/rustyRemote.exe --title vX.Y.Z`
+3. Copie `targeteleaseustyRemote.exe` para uma pasta vazia, por exemplo `pub\`.
+4. `vpk pack -u rustyRemote -v X.Y.Z -p pub -e rustyRemote.exe --packTitle rustyRemote`
+5. `vpk upload github --repoUrl https://github.com/norbertojr/rustyRemote --token <token> --publish --releaseName vX.Y.Z --tag vX.Y.Z`
 
 Os apps instalados baixam a versão nova ao abrir e passam a usá-la na próxima abertura.

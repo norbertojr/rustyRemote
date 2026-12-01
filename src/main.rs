@@ -43,6 +43,9 @@ fn ago(then: u64, now: u64) -> String {
 }
 
 fn main() -> eframe::Result {
+    // Must run first: Velopack calls the exe with install/update/uninstall hooks and applies a
+    // downloaded update before the app starts.
+    velopack::VelopackApp::build().run();
     // wgpu picks Vulkan first, and some Windows Vulkan drivers crash (0xC0000005) creating the device; DX12 is stable.
     if std::env::var_os("WGPU_BACKEND").is_none() {
         // SAFETY: single-threaded at this point, before eframe starts.
@@ -202,7 +205,7 @@ impl App {
         let store = Store::load();
         let updater = update::Updater::new();
         if !store.auto_update_off {
-            updater.check(&cc.egui_ctx, true);
+            updater.check(&cc.egui_ctx);
         }
         theme::install(&cc.egui_ctx, store.light_theme);
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
@@ -971,62 +974,38 @@ impl App {
     }
 }
 
-/// "rustyRemote X disponível" strip above the tabs while an update is offered, downloading or
-/// waiting for a restart. Free function: the dock viewer holds borrows of `App` while it draws.
+/// "rustyRemote X instalado" strip above the tabs once an update is downloaded.
+/// Free function: the dock viewer holds borrows of `App` while it draws.
 fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut String) {
-    {
-        let state = updater.state();
-        let text = match &state {
-            update::State::Available(r) => format!("rustyRemote {} disponível.", r.version),
-            update::State::Installing => "Baixando a atualização…".to_string(),
-            update::State::Installed(v) => {
-                format!("rustyRemote {v} instalado. Vale ao abrir o app de novo.")
-            }
-            _ => return,
-        };
-        Frame::new()
-            .inner_margin(Margin::symmetric(14, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(Icon::Download.unicode().to_string())
-                            .font(theme::icons(16.0))
-                            .color(theme::c().accent),
-                    );
-                    ui.label(RichText::new(text).color(theme::c().text));
-                    if let update::State::Available(r) = state {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::primary_button(
-                                ui,
-                                Some(Icon::RefreshCw),
-                                "Atualizar e reiniciar",
-                            )
-                            .on_hover_text("Baixa e instala; vale ao abrir o app de novo.")
-                            .clicked()
-                            {
-                                updater.install(ui.ctx(), r);
-                            }
-                        });
-                    } else if matches!(state, update::State::Installed(_)) {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::secondary_button(ui, Some(Icon::RefreshCw), "Reiniciar agora")
-                                .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
-                                .clicked()
-                            {
-                                match updater.restart() {
-                                    Ok(()) => {
-                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close)
-                                    }
-                                    Err(e) => *status = e,
-                                }
-                            }
-                        });
-                    } else {
-                        ui.add(egui::Spinner::new().size(14.0).color(theme::c().accent));
+    let update::State::Installed(v) = updater.state() else {
+        return;
+    };
+    Frame::new()
+        .inner_margin(Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(Icon::Download.unicode().to_string())
+                        .font(theme::icons(16.0))
+                        .color(theme::c().accent),
+                );
+                ui.label(
+                    RichText::new(format!("rustyRemote {v} baixado. Vale ao abrir o app de novo."))
+                        .color(theme::c().text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::secondary_button(ui, Some(Icon::RefreshCw), "Reiniciar agora")
+                        .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
+                        .clicked()
+                    {
+                        // On success Velopack exits this process and starts the new version.
+                        if let Err(e) = updater.restart() {
+                            *status = e;
+                        }
                     }
                 });
             });
-    }
+        });
 }
 
 impl App {
@@ -1071,12 +1050,12 @@ impl App {
                 self.save();
             }
             let status = match self.updater.state() {
-                update::State::Checking => "Verificando…".to_string(),
+                update::State::Checking => "Verificando e baixando…".to_string(),
                 update::State::UpToDate => "Você está na versão mais recente.".to_string(),
-                update::State::Available(r) => format!("Versão {} disponível.", r.version),
-                update::State::Installing => "Baixando a atualização…".to_string(),
                 update::State::Failed(e) => e,
-                update::State::Installed(v) => format!("Versão {v} instalada. Vale ao abrir o app de novo."),
+                update::State::Installed(v) => {
+                    format!("Versão {v} baixada. Vale ao abrir o app de novo.")
+                }
                 update::State::Idle => String::new(),
             };
             if !status.is_empty() {
@@ -1084,12 +1063,8 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if let update::State::Available(r) = self.updater.state() {
-                    if theme::primary_button(ui, Some(Icon::RefreshCw), "Atualizar e reiniciar").clicked() {
-                        self.updater.install(ctx, r);
-                    }
-                } else if theme::secondary_button(ui, Some(Icon::RefreshCw), "Verificar agora").clicked() {
-                    self.updater.check(ctx, false);
+                if theme::secondary_button(ui, Some(Icon::RefreshCw), "Verificar agora").clicked() {
+                    self.updater.check(ctx);
                 }
                 close = theme::secondary_button(ui, None, "Fechar").clicked()
                     || ui.input(|i| i.key_pressed(egui::Key::Escape));
