@@ -13,8 +13,7 @@ Gerenciador de conexões remotas para Windows, no estilo do mRemoteNG, feito em 
 
 ## Instalar
 
-Baixe o `rustyRemote-win-Setup.exe` da [última release](../../releases/latest) e execute. O app instala em `%LocalAppData%
-ustyRemote`, cria atalho e se atualiza sozinho.
+Baixe o `rustyRemote-win-Setup.exe` da [última release](../../releases/latest) e execute. O app instala em `%LocalAppData%\rustyRemote`, cria atalho e se atualiza sozinho.
 
 As conexões ficam em `%APPDATA%\rustyRemote\connections.json`.
 
