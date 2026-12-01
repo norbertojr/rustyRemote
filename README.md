@@ -31,7 +31,7 @@ Requer o [vpk](https://docs.velopack.io) (`dotnet tool install -g vpk`).
 
 1. Suba `version` no `Cargo.toml`.
 2. `cargo build --release`
-3. Copie `targeteleaseustyRemote.exe` para uma pasta vazia, por exemplo `pub\`.
+3. Copie `target\release\rustyRemote.exe` para uma pasta vazia, por exemplo `pub`.
 4. `vpk pack -u rustyRemote -v X.Y.Z -p pub -e rustyRemote.exe --packTitle rustyRemote`
 5. `vpk upload github --repoUrl https://github.com/norbertojr/rustyRemote --token <token> --publish --releaseName vX.Y.Z --tag vX.Y.Z`
 
