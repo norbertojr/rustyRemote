@@ -976,7 +976,8 @@ impl App {
 
 /// "rustyRemote X instalado" strip above the tabs once an update is downloaded.
 /// Free function: the dock viewer holds borrows of `App` while it draws.
-fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut String) {
+/// With no session open (`idle`) it restarts on its own; a failed restart leaves `status` set, which stops retries.
+fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut String, idle: bool) {
     let update::State::Installed(v) = updater.state() else {
         return;
     };
@@ -991,10 +992,10 @@ fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut Strin
                 );
                 ui.label(RichText::new(format!("rustyRemote {v} baixado.")).color(theme::c().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::primary_button(ui, Some(Icon::RefreshCw), "Reiniciar")
+                    let clicked = theme::primary_button(ui, Some(Icon::RefreshCw), "Reiniciar")
                         .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
-                        .clicked()
-                    {
+                        .clicked();
+                    if clicked || (idle && status.is_empty()) {
                         // On success Velopack exits this process and starts the new version.
                         if let Err(e) = updater.restart() {
                             *status = e;
@@ -1900,7 +1901,8 @@ impl eframe::App for App {
                         });
                     });
             }
-            update_strip(ui, &self.updater, &mut self.status);
+            let idle = self.dock.iter_all_tabs().all(|(_, t)| t.uid == HOME);
+            update_strip(ui, &self.updater, &mut self.status, idle);
             DockArea::new(&mut self.dock)
                 .style(dock_style(ui))
                 .show_leaf_close_all_buttons(false)
