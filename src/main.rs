@@ -1275,36 +1275,9 @@ fn style_titlebar(hwnd: isize) {
     }
 }
 
-/// 64x64 app icon drawn in code: Dracula-purple rounded tile with a dark screen and stand.
+/// Window/taskbar icon; the same art is embedded in the exe by build.rs (assets/icon.ico).
 fn app_icon() -> egui::IconData {
-    const N: u32 = 64;
-    let tile = [0xBD, 0x93, 0xF9];
-    let screen = [0x28, 0x2A, 0x36];
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            // Rounded-corner tile: outside a 12px corner radius is transparent.
-            let (cx, cy) = (x.min(N - 1 - x) as i32, y.min(N - 1 - y) as i32);
-            let r = 12;
-            let outside = cx < r && cy < r && (r - cx).pow(2) + (r - cy).pow(2) > r * r;
-            let in_screen = (12..52).contains(&x) && (14..40).contains(&y);
-            let in_stand = ((28..36).contains(&x) && (40..46).contains(&y))
-                || ((20..44).contains(&x) && (46..50).contains(&y));
-            let px = if outside {
-                [0, 0, 0, 0]
-            } else if in_screen || in_stand {
-                [screen[0], screen[1], screen[2], 255]
-            } else {
-                [tile[0], tile[1], tile[2], 255]
-            };
-            rgba.extend_from_slice(&px);
-        }
-    }
-    egui::IconData {
-        rgba,
-        width: N,
-        height: N,
-    }
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default()
 }
 
 fn take_focus(hwnd: isize) {
