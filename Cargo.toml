@@ -1,6 +1,6 @@
 [package]
 name = "rustyremote"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Gerenciador de conexões RDP e SSH em abas, feito em Rust + egui"
 
