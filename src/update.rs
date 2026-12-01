@@ -33,7 +33,10 @@ impl Updater {
             Some(a) => State::Installed(a.Version),
             None => State::Idle,
         };
-        Self { state: Arc::new(Mutex::new(state)), um }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+            um,
+        }
     }
 
     pub fn state(&self) -> State {
@@ -72,7 +75,10 @@ impl Updater {
     /// Exits, applies the downloaded update and starts the new version.
     pub fn restart(&self) -> Result<(), String> {
         let um = self.um.as_ref().ok_or("Sem atualização pendente.")?;
-        let asset = um.get_update_pending_restart().ok_or("Sem atualização pendente.")?;
-        um.apply_updates_and_restart(&asset).map_err(|e| e.to_string())
+        let asset = um
+            .get_update_pending_restart()
+            .ok_or("Sem atualização pendente.")?;
+        um.apply_updates_and_restart(&asset)
+            .map_err(|e| e.to_string())
     }
 }

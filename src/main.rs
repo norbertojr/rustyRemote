@@ -989,12 +989,9 @@ fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut Strin
                         .font(theme::icons(16.0))
                         .color(theme::c().accent),
                 );
-                ui.label(
-                    RichText::new(format!("rustyRemote {v} baixado. Vale ao abrir o app de novo."))
-                        .color(theme::c().text),
-                );
+                ui.label(RichText::new(format!("rustyRemote {v} baixado.")).color(theme::c().text));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::secondary_button(ui, Some(Icon::RefreshCw), "Reiniciar agora")
+                    if theme::primary_button(ui, Some(Icon::RefreshCw), "Reiniciar")
                         .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
                         .clicked()
                     {
@@ -1053,9 +1050,7 @@ impl App {
                 update::State::Checking => "Verificando e baixando…".to_string(),
                 update::State::UpToDate => "Você está na versão mais recente.".to_string(),
                 update::State::Failed(e) => e,
-                update::State::Installed(v) => {
-                    format!("Versão {v} baixada. Vale ao abrir o app de novo.")
-                }
+                update::State::Installed(v) => format!("Versão {v} baixada."),
                 update::State::Idle => String::new(),
             };
             if !status.is_empty() {
@@ -1063,7 +1058,17 @@ impl App {
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if theme::secondary_button(ui, Some(Icon::RefreshCw), "Verificar agora").clicked() {
+                if matches!(self.updater.state(), update::State::Installed(_)) {
+                    if theme::primary_button(ui, Some(Icon::RefreshCw), "Reiniciar")
+                        .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
+                        .clicked()
+                    {
+                        // On success Velopack exits this process and starts the new version.
+                        if let Err(e) = self.updater.restart() {
+                            self.status = e;
+                        }
+                    }
+                } else if theme::secondary_button(ui, Some(Icon::RefreshCw), "Verificar agora").clicked() {
                     self.updater.check(ctx);
                 }
                 close = theme::secondary_button(ui, None, "Fechar").clicked()
