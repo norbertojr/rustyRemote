@@ -1,0 +1,30 @@
+[package]
+name = "rustyremote"
+version = "0.1.0"
+edition = "2024"
+description = "Gerenciador de conexões RDP e SSH em abas, feito em Rust + egui"
+
+[[bin]]
+name = "rustyRemote"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
+eframe = "0.37.0"
+egui_dock = "0.22.0"
+egui_xterm = { version = "0.3.0", features = ["pty"] }
+keyring = "4.2.0"
+lucide-icons = "1.84.0"
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse"] }
+
+# Small, fast distributable: the debug build carries no optimisation and full debug info.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
