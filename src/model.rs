@@ -278,6 +278,41 @@ impl Store {
         self.ancestry(id).any(|n| n.id == ancestor)
     }
 
+    /// Puts `id` right before `target`, in `target`'s folder (sidebar order is the order in `nodes`).
+    /// Returns false when nothing changes or a folder would land inside itself.
+    pub fn move_before(&mut self, id: u64, target: u64) -> bool {
+        let Some(parent) = self.get(target).map(|t| t.parent) else {
+            return false;
+        };
+        if id == target || parent.is_some_and(|p| self.is_within(p, id)) {
+            return false;
+        }
+        let Some(from) = self.nodes.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let mut node = self.nodes.remove(from);
+        node.parent = parent;
+        let to = self
+            .nodes
+            .iter()
+            .position(|n| n.id == target)
+            .unwrap_or(from);
+        self.nodes.insert(to, node);
+        true
+    }
+
+    /// Sorts a folder's direct children by name, ignoring case; other nodes keep their slots.
+    pub fn sort_children(&mut self, parent: Option<u64>) {
+        let slots: Vec<usize> = (0..self.nodes.len())
+            .filter(|&i| self.nodes[i].parent == parent)
+            .collect();
+        let mut kids: Vec<Node> = slots.iter().map(|&i| self.nodes[i].clone()).collect();
+        kids.sort_by_key(|n| n.name.to_lowercase());
+        for (i, n) in slots.into_iter().zip(kids) {
+            self.nodes[i] = n;
+        }
+    }
+
     /// Removes the node and all its descendants; returns the removed ids.
     pub fn remove(&mut self, id: u64) -> Vec<u64> {
         let mut removed = vec![id];
@@ -372,6 +407,29 @@ mod tests {
             back.add(None, false) > keep,
             "ids must not be reused after reload"
         );
+    }
+
+    #[test]
+    fn reorder_and_sort() {
+        let mut s = Store::default();
+        let f = s.add(None, true);
+        let [b, c, a] = [0; 3].map(|_| s.add(Some(f), false));
+        for (id, name) in [(b, "b"), (c, "C"), (a, "a")] {
+            s.get_mut(id).unwrap().name = name.into();
+        }
+        let names = |s: &Store| {
+            s.children(Some(f))
+                .map(|n| n.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(s.move_before(a, b));
+        assert_eq!(names(&s), ["a", "b", "C"]);
+        assert!(!s.move_before(f, a), "folder cannot move into itself");
+        s.sort_children(Some(f));
+        assert_eq!(names(&s), ["a", "b", "C"]);
+        s.move_before(c, a);
+        s.sort_children(Some(f));
+        assert_eq!(names(&s), ["a", "b", "C"]);
     }
 
     #[test]

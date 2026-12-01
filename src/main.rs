@@ -151,6 +151,9 @@ enum Action {
     ToggleFavorite(u64),
     /// Drag and drop in the sidebar: node id, new parent folder.
     Move(u64, u64),
+    /// Dragged node dropped on a connection: goes right before it.
+    Place(u64, u64),
+    SortFolder(u64),
     /// Open an unsaved connection from the Home quick-connect bar.
     Quick(Node),
     Rename(u64),
@@ -298,6 +301,15 @@ impl App {
                             self.save();
                         }
                     }
+                }
+                Action::Place(id, target) => {
+                    if self.store.move_before(id, target) {
+                        self.save();
+                    }
+                }
+                Action::SortFolder(id) => {
+                    self.store.sort_children(Some(id));
+                    self.save();
                 }
                 Action::ToggleFavorite(id) => {
                     if let Some(n) = self.store.get_mut(id) {
@@ -466,6 +478,8 @@ impl App {
         r.dnd_set_drag_payload(DragNode(n.id));
         if n.is_folder {
             drop_target(ui, &r, n.id, actions);
+        } else {
+            drop_before(ui, &r, n.id, actions);
         }
         if r.clicked() {
             actions.push(Action::Select(n.id));
@@ -1100,7 +1114,21 @@ fn drop_target(ui: &egui::Ui, r: &egui::Response, folder: u64, actions: &mut Vec
     }
 }
 
-/// "New connection/folder here" entries of a folder's context menu, followed by a separator.
+/// Makes a connection row accept dropped nodes: accent line on its top edge, `Place` on release.
+fn drop_before(ui: &egui::Ui, r: &egui::Response, target: u64, actions: &mut Vec<Action>) {
+    if r.dnd_hover_payload::<DragNode>()
+        .is_some_and(|d| d.0 != target)
+    {
+        let y = r.rect.top();
+        ui.painter()
+            .hline(r.rect.x_range(), y, Stroke::new(2.0, theme::c().accent));
+    }
+    if let Some(d) = r.dnd_release_payload::<DragNode>() {
+        actions.push(Action::Place(d.0, target));
+    }
+}
+
+/// "New connection/folder" and "sort" entries of a folder's context menu, followed by a separator.
 fn folder_add_items(ui: &mut egui::Ui, folder: u64, actions: &mut Vec<Action>) {
     // `add` places the new node under the selected folder, so select it first.
     if ui.button(with_icon(Icon::Plus, "Nova conexão")).clicked() {
@@ -1111,6 +1139,12 @@ fn folder_add_items(ui: &mut egui::Ui, folder: u64, actions: &mut Vec<Action>) {
         .clicked()
     {
         actions.extend([Action::Select(folder), Action::New { folder: true }]);
+    }
+    if ui
+        .button(with_icon(Icon::ArrowDownAZ, "Ordenar A–Z"))
+        .clicked()
+    {
+        actions.push(Action::SortFolder(folder));
     }
     ui.separator();
 }
