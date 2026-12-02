@@ -4,8 +4,8 @@ use crate::model::{RdpOptions, Sound};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 use std::{cell::Cell, ffi::c_void, sync::OnceLock};
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::VARIANT_BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
     IDispatch,
@@ -17,10 +17,12 @@ use windows::Win32::System::Ole::{DISPID_PROPERTYPUT, OleInitialize};
 use windows::Win32::System::Variant::{
     VARIANT, VT_BOOL, VT_BSTR, VT_DISPATCH, VT_I2, VT_I4, VariantClear,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPSIBLINGS,
 };
+use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETCURSOR};
 use windows::core::{
     BOOL, BSTR, Error, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, Result, s, w,
 };
@@ -51,6 +53,28 @@ fn atl() -> std::result::Result<AtlAxGetControl, String> {
     });
     addr.clone()
         .map(|a| unsafe { std::mem::transmute::<usize, AtlAxGetControl>(a) })
+}
+
+/// The RDP control's inner windows ask their parents for a cursor first, and winit (the main window)
+/// answers with egui's last cursor (e.g. the sidebar's resize arrow), which then sticks over the
+/// remote desktop. Answering "not handled" here lets the control show the remote cursor.
+unsafe extern "system" fn own_cursor(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    unsafe {
+        if msg == WM_SETCURSOR && wp.0 != hwnd.0 as usize {
+            return LRESULT(0);
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(own_cursor), id);
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
 }
 
 enum Arg<'a> {
@@ -220,6 +244,7 @@ impl RdpSession {
                 None,
                 None,
             )?;
+            let _ = SetWindowSubclass(hwnd, Some(own_cursor), 1, 0);
             let mut raw = std::ptr::null_mut();
             if let Err(e) = get_control(hwnd, &mut raw).ok() {
                 let _ = DestroyWindow(hwnd);

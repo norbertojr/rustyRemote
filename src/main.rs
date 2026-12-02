@@ -988,36 +988,66 @@ impl App {
     }
 }
 
-/// "rustyRemote X instalado" strip above the tabs once an update is downloaded.
+/// Update notice above the tabs once an update is downloaded (in the layout, not floating: an RDP
+/// session is a native window that would cover anything drawn over it).
 /// Free function: the dock viewer holds borrows of `App` while it draws.
 /// With no session open (`idle`) it restarts on its own; a failed restart leaves `status` set, which stops retries.
 fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut String, idle: bool) {
     let update::State::Installed(v) = updater.state() else {
         return;
     };
-    Frame::new()
-        .inner_margin(Margin::symmetric(14, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(Icon::Download.unicode().to_string())
-                        .font(theme::icons(16.0))
-                        .color(theme::c().accent),
-                );
-                ui.label(RichText::new(format!("rustyRemote {v} baixado.")).color(theme::c().text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let clicked = theme::primary_button(ui, Some(Icon::RefreshCw), "Reiniciar")
-                        .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
-                        .clicked();
-                    if clicked || (idle && status.is_empty()) {
-                        // On success Velopack exits this process and starts the new version.
-                        if let Err(e) = updater.restart() {
-                            *status = e;
+    let later = egui::Id::new("update_later");
+    if ui.data(|d| d.get_temp::<bool>(later).unwrap_or(false)) {
+        return;
+    }
+    let c = theme::c();
+    let width = 560.0_f32.min(ui.available_width() - 16.0);
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
+        Frame::new()
+            .fill(c.card)
+            .stroke(Stroke::new(1.0, c.danger))
+            .corner_radius(theme::RADIUS)
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(width - 28.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(Icon::TriangleAlert.unicode().to_string())
+                            .font(theme::icons(18.0))
+                            .color(c.danger),
+                    );
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(format!("Atualização disponível: rustyRemote {v}"))
+                                .strong()
+                                .color(c.text),
+                        );
+                        ui.label(
+                            RichText::new("Reinicie para usar a versão nova.")
+                                .small()
+                                .color(c.text_muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if theme::secondary_button(ui, None, "Mais tarde").clicked() {
+                            ui.data_mut(|d| d.insert_temp(later, true));
                         }
-                    }
+                        let clicked = theme::primary_button(ui, None, "Reiniciar")
+                            .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
+                            .clicked();
+                        if clicked || (idle && status.is_empty()) {
+                            // On success Velopack exits this process and starts the new version.
+                            if let Err(e) = updater.restart() {
+                                *status = e;
+                            }
+                        }
+                    });
                 });
             });
-        });
+    });
+    ui.add_space(8.0);
 }
 
 impl App {
