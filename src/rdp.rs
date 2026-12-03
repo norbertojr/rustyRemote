@@ -23,7 +23,7 @@ use windows::Win32::System::Variant::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    CreateWindowExW, DestroyWindow, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPSIBLINGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_SETCURSOR};
@@ -234,6 +234,9 @@ pub struct RdpSession {
     reconnect_to: Cell<Option<(i32, i32)>>,
     /// Areas (x, y, w, h in the session's pixels) hidden so egui can draw over them.
     holes: std::cell::RefCell<Vec<[i32; 4]>>,
+    /// When the session was first seen connected since the last (re)connect, and refreshes done since.
+    connected_at: Cell<Option<Instant>>,
+    refreshed: Cell<usize>,
 }
 
 impl RdpSession {
@@ -281,6 +284,8 @@ impl RdpSession {
                 pending: Cell::new(None),
                 reconnect_to: Cell::new(None),
                 holes: Default::default(),
+                connected_at: Cell::new(None),
+                refreshed: Cell::new(0),
             };
             put(&s.ctl, "Server", Arg::Str(host))?;
             put(&s.ctl, "UserName", Arg::Str(user))?;
@@ -304,6 +309,7 @@ impl RdpSession {
     }
 
     pub fn reconnect(&self) -> Result<()> {
+        self.connected_at.set(None);
         call(&self.ctl, "Connect", vec![])
     }
 
@@ -322,8 +328,9 @@ impl RdpSession {
             let _ = self.reconnect();
             return true;
         }
+        let refreshing = self.status() == 1 && self.refresh_after_logon();
         let Some((w, h, since)) = self.pending.get() else {
-            return false;
+            return refreshing;
         };
         if since.elapsed() < RESIZE_DEBOUNCE || self.status() != 1 {
             return true;
@@ -331,6 +338,29 @@ impl RdpSession {
         self.pending.set(None);
         if call(&self.ctl, "Disconnect", vec![]).is_ok() {
             self.reconnect_to.set(Some((w, h)));
+        }
+        true
+    }
+
+    /// Some servers leave parts of the picture white after logon until the tab is switched. Hiding
+    /// and showing the control, as a tab switch does, makes it ask the server for the whole screen.
+    fn refresh_after_logon(&self) -> bool {
+        const AT: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(8)];
+        let Some(since) = self.connected_at.get() else {
+            self.connected_at.set(Some(Instant::now()));
+            self.refreshed.set(0);
+            return true;
+        };
+        let i = self.refreshed.get();
+        let Some(due) = AT.get(i) else {
+            return false;
+        };
+        if since.elapsed() >= *due && self.last.get().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
+            self.refreshed.set(i + 1);
         }
         true
     }
