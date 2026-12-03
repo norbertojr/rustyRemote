@@ -1447,6 +1447,7 @@ struct Viewer<'a> {
     shown: HashSet<u64>,
     /// Native child windows cover egui popups, so hide RDP while one is open.
     hide_rdp: bool,
+    flyout_right: Option<f32>,
     actions: Vec<Action>,
 }
 
@@ -1728,6 +1729,8 @@ impl TabViewer for Viewer<'_> {
                 1 if !self.hide_rdp => {
                     self.shown.insert(tab.uid);
                     s.place(Some(px));
+                    let cut = self.flyout_right.map_or(0.0, |x| (x - r.min.x) * ppp);
+                    s.cut_left(cut.round().max(0.0) as i32);
                     if s.tick() {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(100));
@@ -1823,6 +1826,8 @@ impl eframe::App for App {
             top: 10,
             bottom: 10,
         });
+        // Right edge of the open flyout: RDP stays visible beside it, cut where the flyout covers it.
+        let mut flyout_right = None;
         if !self.store.sidebar_unpinned {
             self.flyout = false;
             egui::Panel::left("sidebar")
@@ -1869,6 +1874,7 @@ impl eframe::App for App {
                                 self.sidebar(ui, &mut actions);
                             });
                     });
+                flyout_right = Some(area.response.rect.right());
                 // Close on a click outside the rail and the flyout (popups opened from it stay safe).
                 let pressed_outside = ctx.input(|i| {
                     i.pointer.any_pressed()
@@ -1885,8 +1891,7 @@ impl eframe::App for App {
             }
         }
 
-        let hide_rdp = self.flyout
-            || self.confirm_delete.is_some()
+        let hide_rdp = self.confirm_delete.is_some()
             || self.backup.is_some()
             || self.about
             || egui::Popup::is_any_open(&ctx);
@@ -1908,6 +1913,7 @@ impl eframe::App for App {
             hwnd: self.hwnd,
             shown: HashSet::new(),
             hide_rdp,
+            flyout_right,
             actions: Vec::new(),
         };
         // Chrome-coloured frame: the tab strip sits on it and the rounded tab body is the content card.

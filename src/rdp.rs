@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use std::{cell::Cell, ffi::c_void, sync::OnceLock};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
     IDispatch,
@@ -213,6 +214,8 @@ pub struct RdpSession {
     pending: Cell<Option<(i32, i32, Instant)>>,
     /// Size to reconnect at once the resize disconnect completes.
     reconnect_to: Cell<Option<(i32, i32)>>,
+    /// Pixels hidden on the left (under the sidebar flyout).
+    cut: Cell<i32>,
 }
 
 impl RdpSession {
@@ -259,6 +262,7 @@ impl RdpSession {
                 size: Cell::new((w, h)),
                 pending: Cell::new(None),
                 reconnect_to: Cell::new(None),
+                cut: Cell::new(0),
             };
             put(&s.ctl, "Server", Arg::Str(host))?;
             put(&s.ctl, "UserName", Arg::Str(user))?;
@@ -348,6 +352,20 @@ impl RdpSession {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
+        }
+    }
+}
+
+impl RdpSession {
+    /// Hides the leftmost `px` pixels with a window region, so egui can draw over them without the
+    /// session being resized (a resize would ask the server for a new resolution).
+    pub fn cut_left(&self, px: i32) {
+        if self.cut.replace(px) == px {
+            return;
+        }
+        unsafe {
+            let rgn = (px > 0).then(|| CreateRectRgn(px, 0, 1 << 16, 1 << 16));
+            let _ = SetWindowRgn(self.hwnd, rgn, true);
         }
     }
 }
