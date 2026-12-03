@@ -1005,12 +1005,11 @@ impl App {
 
 /// Floating update notice at the bottom once an update is downloaded. RDP sessions get a hole cut
 /// where it sits (see `Viewer::holes`), so it shows over them too. Returns its rect.
-/// With no session open (`idle`) it restarts on its own; a failed restart leaves `status` set, which stops retries.
+/// Restarts only when the user clicks "Reiniciar".
 fn update_toast(
     ctx: &egui::Context,
     updater: &update::Updater,
     status: &mut String,
-    idle: bool,
 ) -> Option<egui::Rect> {
     let update::State::Installed(v) = updater.state() else {
         return None;
@@ -1061,7 +1060,7 @@ fn update_toast(
                         if theme::secondary_button(ui, None, "Mais tarde").clicked() {
                             ui.data_mut(|d| d.insert_temp(later, true));
                         }
-                        if clicked || (idle && status.is_empty()) {
+                        if clicked {
                             // On success Velopack exits this process and starts the new version.
                             if let Err(e) = updater.restart() {
                                 *status = e;
@@ -1964,8 +1963,7 @@ impl eframe::App for App {
             self.updater.check(&ctx);
         }
         ctx.request_repaint_after(UPDATE_EVERY);
-        let idle = self.dock.iter_all_tabs().all(|(_, t)| t.uid == HOME);
-        holes.extend(update_toast(&ctx, &self.updater, &mut self.status, idle));
+        holes.extend(update_toast(&ctx, &self.updater, &mut self.status));
         let mut viewer = Viewer {
             quick: &mut self.quick,
             quick_ssh: &mut self.quick_ssh,
