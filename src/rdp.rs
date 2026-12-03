@@ -1,6 +1,6 @@
 //! RDP inside a tab: hosts the Windows RDP ActiveX control (as mRemoteNG does) in a child window
 //! that the UI positions over the tab area each frame.
-use crate::model::{RdpOptions, Sound};
+use crate::model::{Quality, RdpOptions, Sound};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 use std::{cell::Cell, ffi::c_void, sync::OnceLock};
@@ -201,6 +201,21 @@ fn apply_options(ctl: &IDispatch, adv: &IDispatch, o: &RdpOptions) {
             Sound::Off => 2,
         };
         let _ = put(&sec, "AudioRedirectionMode", Arg::Int(audio));
+    }
+    // NetworkConnectionType: 7 = detect, 2 = slow broadband, 6 = LAN. PerformanceFlags: 0x2F turns
+    // off wallpaper, window drag, menu animation, themes and cursor shadow; 0x180 turns on font
+    // smoothing and desktop composition.
+    let (net, depth, flags) = match o.quality {
+        Quality::Auto => (7, None, None),
+        Quality::Speed => (2, Some(16), Some(0x2F)),
+        Quality::Best => (6, Some(32), Some(0x180)),
+    };
+    let _ = put(&adv9, "NetworkConnectionType", Arg::Int(net));
+    if let Some(d) = depth {
+        let _ = put(ctl, "ColorDepth", Arg::Int(d));
+    }
+    if let Some(f) = flags {
+        let _ = put(&adv9, "PerformanceFlags", Arg::Int(f));
     }
 }
 

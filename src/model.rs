@@ -33,6 +33,16 @@ pub enum Sound {
     Off,
 }
 
+/// Picture quality vs. speed of an RDP session.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum Quality {
+    /// Windows picks by measuring the network.
+    #[default]
+    Auto,
+    Speed,
+    Best,
+}
+
 /// RDP device and input redirection, as in mRemoteNG's "Redirecionar" group.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 #[serde(default)]
@@ -45,6 +55,7 @@ pub struct RdpOptions {
     pub key_combos: bool,
     pub console: bool,
     pub sound: Sound,
+    pub quality: Quality,
 }
 
 impl Default for RdpOptions {
@@ -56,6 +67,7 @@ impl Default for RdpOptions {
             key_combos: true,
             console: false,
             sound: Sound::Local,
+            quality: Quality::Auto,
         }
     }
 }

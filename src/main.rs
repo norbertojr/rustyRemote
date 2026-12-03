@@ -11,7 +11,7 @@ use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke,
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 use egui_xterm::TerminalRuntime;
 use egui_xterm::pty::{PtyBackend, PtyConfig};
-use model::{Node, Os, Protocol, Sound, Store};
+use model::{Node, Os, Protocol, Quality, Sound, Store};
 use std::collections::HashSet;
 use theme::{Icon, with_icon};
 
@@ -960,6 +960,17 @@ impl App {
                                 changed = true;
                             }
                         });
+                        ui.add_space(6.0);
+                        theme::field(ui, "Qualidade", |ui| {
+                            let cur = o.quality as usize;
+                            if let Some(i) =
+                                theme::segmented(ui, &["Automática", "Velocidade", "Qualidade"], cur)
+                                    .filter(|&i| i != cur)
+                            {
+                                o.quality = [Quality::Auto, Quality::Speed, Quality::Best][i];
+                                changed = true;
+                            }
+                        });
                         ui.label(
                             RichText::new("Mudanças valem na próxima conexão.")
                                 .font(theme::body(theme::SIZE_SMALL))
@@ -1343,6 +1354,19 @@ fn style_titlebar(hwnd: isize) {
         }
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
     }
+}
+
+/// Cursor position in the main window's client area, in physical pixels.
+fn cursor_pos(hwnd: isize) -> Option<egui::Pos2> {
+    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT::default();
+    unsafe {
+        GetCursorPos(&mut p).ok()?;
+        ScreenToClient(HWND(hwnd as _), &mut p).ok().ok()?;
+    }
+    Some(egui::pos2(p.x as f32, p.y as f32))
 }
 
 /// Window/taskbar icon; the same art is embedded in the exe by build.rs (assets/icon.ico).
@@ -1882,9 +1906,18 @@ impl eframe::App for App {
                             !area.response.rect.contains(p) && !rail_rect.contains(p)
                         })
                 });
-                if pressed_outside
+                // An RDP session is a native window: egui sees no pointer over it, so ask Windows
+                // where the cursor is and close once it moves past the flyout onto the session.
+                let over_session = cursor_pos(self.hwnd).is_some_and(|p| {
+                    let p = p / ctx.pixels_per_point();
+                    p.x > area.response.rect.right() + 8.0 && ctx.content_rect().contains(p)
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                if (pressed_outside || over_session)
                     && !egui::Popup::is_any_open(&ctx)
                     && self.confirm_delete.is_none()
+                    && self.renaming.is_none()
+                    && !self.inspector
                 {
                     self.flyout = false;
                 }
