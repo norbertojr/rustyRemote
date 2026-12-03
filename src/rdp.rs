@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 use std::{cell::Cell, ffi::c_void, sync::OnceLock};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+    RGN_DIFF, RedrawWindow, SetWindowRgn,
+};
 use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPATCH_PROPERTYPUT, DISPPARAMS,
     IDispatch,
@@ -229,8 +232,8 @@ pub struct RdpSession {
     pending: Cell<Option<(i32, i32, Instant)>>,
     /// Size to reconnect at once the resize disconnect completes.
     reconnect_to: Cell<Option<(i32, i32)>>,
-    /// Pixels hidden on the left (under the sidebar flyout).
-    cut: Cell<i32>,
+    /// Areas (x, y, w, h in the session's pixels) hidden so egui can draw over them.
+    holes: std::cell::RefCell<Vec<[i32; 4]>>,
 }
 
 impl RdpSession {
@@ -277,7 +280,7 @@ impl RdpSession {
                 size: Cell::new((w, h)),
                 pending: Cell::new(None),
                 reconnect_to: Cell::new(None),
-                cut: Cell::new(0),
+                holes: Default::default(),
             };
             put(&s.ctl, "Server", Arg::Str(host))?;
             put(&s.ctl, "UserName", Arg::Str(user))?;
@@ -372,16 +375,34 @@ impl RdpSession {
 }
 
 impl RdpSession {
-    /// Hides the leftmost `px` pixels with a window region, so egui can draw over them without the
-    /// session being resized (a resize would ask the server for a new resolution).
-    pub fn cut_left(&self, px: i32) {
-        if self.cut.replace(px) == px {
+    /// Hides `holes` with a window region, so egui can draw over them without the session being
+    /// resized (a resize would ask the server for a new resolution).
+    pub fn set_holes(&self, holes: Vec<[i32; 4]>) {
+        if *self.holes.borrow() == holes {
             return;
         }
         unsafe {
-            let rgn = (px > 0).then(|| CreateRectRgn(px, 0, 1 << 16, 1 << 16));
+            let rgn = (!holes.is_empty()).then(|| {
+                let rgn = CreateRectRgn(0, 0, 1 << 16, 1 << 16);
+                for [x, y, w, h] in &holes {
+                    let hole = CreateRectRgn(*x, *y, x + w, y + h);
+                    CombineRgn(Some(rgn), Some(rgn), Some(hole), RGN_DIFF);
+                    let _ = DeleteObject(hole.into());
+                }
+                rgn
+            });
+            // The window owns the region from here on.
             let _ = SetWindowRgn(self.hwnd, rgn, true);
+            // The control's inner windows do not repaint on their own when the region changes and
+            // stay white until the tab is switched; ask them to redraw.
+            let _ = RedrawWindow(
+                Some(self.hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
         }
+        *self.holes.borrow_mut() = holes;
     }
 }
 

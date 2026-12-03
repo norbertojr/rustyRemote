@@ -23,6 +23,8 @@ const FAVORITES: u64 = 0;
 const HOME: u64 = 0;
 /// Quick-connect tabs use node ids from here down, far from saved ids, so they never match one.
 const QUICK_BASE: u64 = u64::MAX / 2;
+/// How often a running app looks for a new release.
+const UPDATE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -200,6 +202,7 @@ struct App {
     /// "Sobre" dialog open.
     about: bool,
     updater: update::Updater,
+    last_check: std::time::Instant,
 }
 
 impl App {
@@ -248,6 +251,7 @@ impl App {
             probe: probe::Prober::start(cc.egui_ctx.clone()),
             about: false,
             updater,
+            last_check: std::time::Instant::now(),
         }
     }
 
@@ -999,55 +1003,64 @@ impl App {
     }
 }
 
-/// Update notice above the tabs once an update is downloaded (in the layout, not floating: an RDP
-/// session is a native window that would cover anything drawn over it).
-/// Free function: the dock viewer holds borrows of `App` while it draws.
+/// Floating update notice at the bottom once an update is downloaded. RDP sessions get a hole cut
+/// where it sits (see `Viewer::holes`), so it shows over them too. Returns its rect.
 /// With no session open (`idle`) it restarts on its own; a failed restart leaves `status` set, which stops retries.
-fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut String, idle: bool) {
+fn update_toast(
+    ctx: &egui::Context,
+    updater: &update::Updater,
+    status: &mut String,
+    idle: bool,
+) -> Option<egui::Rect> {
     let update::State::Installed(v) = updater.state() else {
-        return;
+        return None;
     };
     let later = egui::Id::new("update_later");
-    if ui.data(|d| d.get_temp::<bool>(later).unwrap_or(false)) {
-        return;
+    if ctx.data(|d| d.get_temp::<bool>(later).unwrap_or(false)) {
+        return None;
     }
     let c = theme::c();
-    let width = 560.0_f32.min(ui.available_width() - 16.0);
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-        Frame::new()
-            .fill(c.card)
-            .stroke(Stroke::new(1.0, c.danger))
-            .corner_radius(theme::RADIUS)
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_width(width - 28.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(Icon::TriangleAlert.unicode().to_string())
-                            .font(theme::icons(18.0))
-                            .color(c.danger),
-                    );
-                    ui.vertical(|ui| {
+    let area = egui::Area::new(egui::Id::new("update_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -28.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(c.card)
+                .stroke(Stroke::new(1.0, c.danger))
+                .corner_radius(theme::RADIUS)
+                .inner_margin(Margin::symmetric(14, 10))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(40),
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Atualização disponível: rustyRemote {v}"))
-                                .strong()
-                                .color(c.text),
+                            RichText::new(Icon::TriangleAlert.unicode().to_string())
+                                .font(theme::icons(18.0))
+                                .color(c.danger),
                         );
-                        ui.label(
-                            RichText::new("Reinicie para usar a versão nova.")
-                                .small()
-                                .color(c.text_muted),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::secondary_button(ui, None, "Mais tarde").clicked() {
-                            ui.data_mut(|d| d.insert_temp(later, true));
-                        }
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("Atualização disponível: rustyRemote {v}"))
+                                    .strong()
+                                    .color(c.text),
+                            );
+                            ui.label(
+                                RichText::new("Reinicie para usar a versão nova.")
+                                    .small()
+                                    .color(c.text_muted),
+                            );
+                        });
+                        ui.add_space(24.0);
                         let clicked = theme::primary_button(ui, None, "Reiniciar")
                             .on_hover_text("Fecha as sessões abertas e abre a versão nova.")
                             .clicked();
+                        if theme::secondary_button(ui, None, "Mais tarde").clicked() {
+                            ui.data_mut(|d| d.insert_temp(later, true));
+                        }
                         if clicked || (idle && status.is_empty()) {
                             // On success Velopack exits this process and starts the new version.
                             if let Err(e) = updater.restart() {
@@ -1056,9 +1069,8 @@ fn update_strip(ui: &mut egui::Ui, updater: &update::Updater, status: &mut Strin
                         }
                     });
                 });
-            });
-    });
-    ui.add_space(8.0);
+        });
+    Some(area.response.rect)
 }
 
 impl App {
@@ -1471,7 +1483,8 @@ struct Viewer<'a> {
     shown: HashSet<u64>,
     /// Native child windows cover egui popups, so hide RDP while one is open.
     hide_rdp: bool,
-    flyout_right: Option<f32>,
+    /// Screen areas egui draws over (flyout, update notice): cut out of RDP sessions.
+    holes: Vec<egui::Rect>,
     actions: Vec<Action>,
 }
 
@@ -1753,8 +1766,17 @@ impl TabViewer for Viewer<'_> {
                 1 if !self.hide_rdp => {
                     self.shown.insert(tab.uid);
                     s.place(Some(px));
-                    let cut = self.flyout_right.map_or(0.0, |x| (x - r.min.x) * ppp);
-                    s.cut_left(cut.round().max(0.0) as i32);
+                    let holes = self
+                        .holes
+                        .iter()
+                        .map(|h| h.intersect(r))
+                        .filter(|h| h.is_positive())
+                        .map(|h| {
+                            [h.min.x - r.min.x, h.min.y - r.min.y, h.width(), h.height()]
+                                .map(|v| (v * ppp).round() as i32)
+                        })
+                        .collect();
+                    s.set_holes(holes);
                     if s.tick() {
                         ui.ctx()
                             .request_repaint_after(std::time::Duration::from_millis(100));
@@ -1850,8 +1872,8 @@ impl eframe::App for App {
             top: 10,
             bottom: 10,
         });
-        // Right edge of the open flyout: RDP stays visible beside it, cut where the flyout covers it.
-        let mut flyout_right = None;
+        // What egui draws over the tabs; RDP stays visible around it.
+        let mut holes = Vec::new();
         if !self.store.sidebar_unpinned {
             self.flyout = false;
             egui::Panel::left("sidebar")
@@ -1898,7 +1920,7 @@ impl eframe::App for App {
                                 self.sidebar(ui, &mut actions);
                             });
                     });
-                flyout_right = Some(area.response.rect.right());
+                holes.push(area.response.rect);
                 // Close on a click outside the rail and the flyout (popups opened from it stay safe).
                 let pressed_outside = ctx.input(|i| {
                     i.pointer.any_pressed()
@@ -1936,6 +1958,14 @@ impl eframe::App for App {
                 .map(|n| (n.id, n.host.trim().to_string(), n.port))
                 .collect(),
         );
+        // Checks again every hour, so a long-running app also gets the notice.
+        if !self.store.auto_update_off && self.last_check.elapsed() > UPDATE_EVERY {
+            self.last_check = std::time::Instant::now();
+            self.updater.check(&ctx);
+        }
+        ctx.request_repaint_after(UPDATE_EVERY);
+        let idle = self.dock.iter_all_tabs().all(|(_, t)| t.uid == HOME);
+        holes.extend(update_toast(&ctx, &self.updater, &mut self.status, idle));
         let mut viewer = Viewer {
             quick: &mut self.quick,
             quick_ssh: &mut self.quick_ssh,
@@ -1946,7 +1976,7 @@ impl eframe::App for App {
             hwnd: self.hwnd,
             shown: HashSet::new(),
             hide_rdp,
-            flyout_right,
+            holes,
             actions: Vec::new(),
         };
         // Chrome-coloured frame: the tab strip sits on it and the rounded tab body is the content card.
@@ -2004,8 +2034,6 @@ impl eframe::App for App {
                         });
                     });
             }
-            let idle = self.dock.iter_all_tabs().all(|(_, t)| t.uid == HOME);
-            update_strip(ui, &self.updater, &mut self.status, idle);
             DockArea::new(&mut self.dock)
                 .style(dock_style(ui))
                 .show_leaf_close_all_buttons(false)
