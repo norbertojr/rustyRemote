@@ -1964,6 +1964,20 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(UPDATE_EVERY);
         holes.extend(update_toast(&ctx, &self.updater, &mut self.status));
+        // Tooltips and menus can reach over a session, whose native window would cover them.
+        let popups: Vec<egui::Rect> = ctx.memory(|m| {
+            m.areas()
+                .visible_layer_ids()
+                .into_iter()
+                .filter(|l| matches!(l.order, egui::Order::Tooltip | egui::Order::Foreground))
+                .filter_map(|l| m.area_rect(l.id))
+                .collect()
+        });
+        if !popups.is_empty() {
+            // Rects lag a frame; repaint so the hole follows the popup and closes after it.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        holes.extend(popups);
         let mut viewer = Viewer {
             quick: &mut self.quick,
             quick_ssh: &mut self.quick_ssh,
