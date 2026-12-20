@@ -528,11 +528,29 @@ impl App {
         if r.clicked() {
             actions.push(Action::Select(n.id));
         }
+        // Folders get a chevron at the right edge (same spot as top-level folders); pencil and "i" move left of it.
+        let inset = if n.is_folder {
+            let chevron = if open {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            };
+            ui.painter().text(
+                egui::pos2(r.rect.right() - 14.0, r.rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                chevron.unicode(),
+                theme::icons(14.0),
+                theme::c().text_muted,
+            );
+            28.0
+        } else {
+            0.0
+        };
         let edit_id = ui.make_persistent_id(("edit", n.id));
         if theme::row_action(
             ui,
             r.rect,
-            4.0,
+            4.0 + inset,
             edit_id,
             Icon::Pencil,
             tr("Editar"),
@@ -543,7 +561,7 @@ impl App {
         // Description, when there is one: an "i" left of the pencil, text in its tooltip.
         if !n.description.trim().is_empty() {
             let info_id = ui.make_persistent_id(("info", n.id));
-            theme::row_info(ui, r.rect, 32.0, info_id, n.description.trim());
+            theme::row_info(ui, r.rect, 32.0 + inset, info_id, n.description.trim());
         }
         if r.double_clicked() && !n.is_folder {
             actions.push(Action::Open(n.id));
@@ -673,7 +691,13 @@ impl App {
                             .store
                             .nodes
                             .iter()
-                            .filter(|n| n.is_folder)
+                            // A top-level folder holding subfolders stays open, so the
+                            // collapsed list still shows its folders (like mRemoteNG's root).
+                            .filter(|n| {
+                                n.is_folder
+                                    && (n.parent.is_some()
+                                        || !self.store.children(Some(n.id)).any(|c| c.is_folder))
+                            })
                             .map(|n| n.id)
                             .collect();
                         if !folders.is_empty() {
@@ -684,10 +708,9 @@ impl App {
                                 (Icon::ChevronsUpDown, tr("Expandir todas as pastas"))
                             };
                             if theme::icon_button(ui, icon, label).clicked() {
+                                self.collapsed.retain(|k| *k == FAVORITES);
                                 if any_open {
                                     self.collapsed.extend(folders);
-                                } else {
-                                    self.collapsed.retain(|k| *k == FAVORITES);
                                 }
                             }
                         }
