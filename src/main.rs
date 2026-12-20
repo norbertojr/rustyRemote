@@ -396,6 +396,43 @@ impl App {
         self.save();
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab switch tabs. Only while egui has the keyboard:
+    /// an RDP session keeps its own keys.
+    fn tab_keys(&mut self, ctx: &egui::Context) {
+        use egui::{Key, Modifiers};
+        // Shift first: a plain Ctrl+Tab check would also match Ctrl+Shift+Tab.
+        let (prev, next) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
+                i.consume_key(Modifiers::CTRL, Key::Tab),
+            )
+        });
+        if !(prev || next) {
+            return;
+        }
+        let Some(leaf_path) = self.dock.focused_leaf() else {
+            return;
+        };
+        let Ok(leaf) = self.dock.leaf(leaf_path) else {
+            return;
+        };
+        let (n, active) = (leaf.tabs.len(), leaf.active.0);
+        if n == 0 || active >= n {
+            return;
+        }
+        let at = |t| egui_dock::TabPath {
+            surface: leaf_path.surface,
+            node: leaf_path.node,
+            tab: egui_dock::TabIndex(t),
+        };
+        let t = if next {
+            (active + 1) % n
+        } else {
+            (active + n - 1) % n
+        };
+        let _ = self.dock.set_active_tab(at(t));
+    }
+
     fn focus(&mut self, uid: u64) -> bool {
         let Some(path) = self.dock.find_tab_from(|t| t.uid == uid) else {
             return false;
@@ -511,9 +548,16 @@ impl App {
         if r.double_clicked() && !n.is_folder {
             actions.push(Action::Open(n.id));
         }
+        // Connections directly in this folder, for "Conectar todas".
+        let kids: Vec<u64> = self
+            .store
+            .children(Some(n.id))
+            .filter(|c| !c.is_folder)
+            .map(|c| c.id)
+            .collect();
         r.context_menu(|ui| {
             if n.is_folder {
-                folder_add_items(ui, n.id, actions);
+                folder_add_items(ui, n.id, &kids, actions);
             }
             if !n.is_folder && ui.button(with_icon(Icon::Play, tr("Conectar"))).clicked() {
                 actions.push(Action::Open(n.id));
@@ -625,6 +669,28 @@ impl App {
                         if theme::icon_button(ui, Icon::FolderPlus, tr("Nova pasta")).clicked() {
                             actions.push(Action::New { folder: true });
                         }
+                        let folders: Vec<u64> = self
+                            .store
+                            .nodes
+                            .iter()
+                            .filter(|n| n.is_folder)
+                            .map(|n| n.id)
+                            .collect();
+                        if !folders.is_empty() {
+                            let any_open = folders.iter().any(|id| !self.collapsed.contains(id));
+                            let (icon, label) = if any_open {
+                                (Icon::ChevronsDownUp, tr("Recolher todas as pastas"))
+                            } else {
+                                (Icon::ChevronsUpDown, tr("Expandir todas as pastas"))
+                            };
+                            if theme::icon_button(ui, icon, label).clicked() {
+                                if any_open {
+                                    self.collapsed.extend(folders);
+                                } else {
+                                    self.collapsed.retain(|k| *k == FAVORITES);
+                                }
+                            }
+                        }
                         if theme::icon_button(ui, Icon::Plus, tr("Nova conexão")).clicked() {
                             actions.push(Action::New { folder: false });
                         }
@@ -663,7 +729,13 @@ impl App {
                                 .filter(|n| {
                                     !n.is_folder
                                         && (n.name.to_lowercase().contains(&q)
-                                            || n.host.to_lowercase().contains(&q))
+                                            || n.host.to_lowercase().contains(&q)
+                                            || n.parent.is_some_and(|p| {
+                                                self.store
+                                                    .folder_path(p)
+                                                    .to_lowercase()
+                                                    .contains(&q)
+                                            }))
                                 })
                                 .cloned()
                                 .collect();
@@ -736,8 +808,14 @@ impl App {
                             ) {
                                 actions.push(Action::Edit(f.id));
                             }
+                            let kids: Vec<u64> = self
+                                .store
+                                .children(Some(f.id))
+                                .filter(|c| !c.is_folder)
+                                .map(|c| c.id)
+                                .collect();
                             r.context_menu(|ui| {
-                                folder_add_items(ui, f.id, actions);
+                                folder_add_items(ui, f.id, &kids, actions);
                                 if ui
                                     .button(with_icon(Icon::Pencil, tr("Editar pasta")))
                                     .clicked()
@@ -1208,7 +1286,8 @@ fn drop_before(ui: &egui::Ui, r: &egui::Response, target: u64, actions: &mut Vec
 }
 
 /// "New connection/folder" and "sort" entries of a folder's context menu, followed by a separator.
-fn folder_add_items(ui: &mut egui::Ui, folder: u64, actions: &mut Vec<Action>) {
+/// `kids`: connections directly in the folder, for "Conectar todas".
+fn folder_add_items(ui: &mut egui::Ui, folder: u64, kids: &[u64], actions: &mut Vec<Action>) {
     // `add` places the new node under the selected folder, so select it first.
     if ui
         .button(with_icon(Icon::Plus, tr("Nova conexão")))
@@ -1229,6 +1308,16 @@ fn folder_add_items(ui: &mut egui::Ui, folder: u64, actions: &mut Vec<Action>) {
         actions.push(Action::SortFolder(folder));
     }
     ui.separator();
+    if !kids.is_empty()
+        && ui
+            .button(with_icon(
+                Icon::Play,
+                &trf("Conectar todas ({})", kids.len()),
+            ))
+            .clicked()
+    {
+        actions.extend(kids.iter().map(|&id| Action::Open(id)));
+    }
 }
 
 /// Password dialog for export (`file` = None) or import (`file` = the chosen backup's bytes).
@@ -1739,7 +1828,33 @@ impl TabViewer for Viewer<'_> {
         if tab.uid == HOME {
             return with_icon(Icon::House, tr("Início")).into();
         }
-        tab.title.clone().into()
+        // The folder name goes on a smaller second line, so same-named servers can be told apart.
+        let Some(folder) = self
+            .store
+            .get(tab.node)
+            .and_then(|n| n.parent)
+            .and_then(|p| self.store.get(p))
+        else {
+            return tab.title.clone().into();
+        };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            &tab.title,
+            0.0,
+            egui::TextFormat::simple(theme::body(theme::SIZE_BODY), Color32::PLACEHOLDER),
+        );
+        job.append(
+            &format!("\n{}", folder.name),
+            0.0,
+            egui::TextFormat::simple(theme::body(11.0), theme::c().text_muted),
+        );
+        job.into()
+    }
+
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        if let Some(p) = self.store.get(tab.node).and_then(|n| n.parent) {
+            response.clone().on_hover_text(self.store.folder_path(p));
+        }
     }
 
     fn id(&mut self, tab: &mut Tab) -> egui::Id {
@@ -1869,6 +1984,7 @@ impl eframe::App for App {
         if ctx.input(|i| i.pointer.any_pressed()) {
             take_focus(self.hwnd);
         }
+        self.tab_keys(&ctx);
 
         if !ctx.egui_wants_keyboard_input() {
             if let Some(id) = self.selected {
