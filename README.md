@@ -5,7 +5,10 @@ English | [Português](README.pt-BR.md)
 Remote connection manager for Windows in the style of mRemoteNG, written in Rust + egui. The app's interface is in English or Portuguese: it follows Windows, and you can change it under **⋮ → About rustyRemote**.
 
 - **RDP embedded in tabs** (the Windows ActiveX control), reconnecting at the window's size when it is maximized.
-- **SSH** in a terminal tab, with saved passwords.
+- **SSH** in a terminal tab, with saved passwords, plus an **SFTP** file window (upload, download, permissions, built-in editor with Ctrl+F).
+- **VNC** in a tab (Ctrl+Alt+Del, shared clipboard) and **web pages** (HTTP/HTTPS) in a tab.
+- **Ctrl+K** search to find and open any connection; Quick connect for RDP, SSH, VNC and HTTP.
+- Folder credentials that connections can inherit, and **Recently deleted** (restore within 30 days).
 - RDP options per connection: clipboard, drives, printers, key combinations, console session, sound, picture quality.
 - Folders, favorites, recent connections, search, quick connect, and online status for each host.
 - Passwords stay in the **Windows Credential Manager**, never in a file.

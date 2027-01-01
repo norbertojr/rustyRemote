@@ -5,7 +5,10 @@
 Gerenciador de conexões remotas para Windows, no estilo do mRemoteNG, feito em Rust + egui. A interface é em português ou inglês: segue o Windows e pode ser trocada em **⋮ → Sobre o rustyRemote**.
 
 - **RDP embutido em abas** (controle ActiveX do Windows), reconecta no tamanho da janela ao maximizar.
-- **SSH** em terminal na aba, com senha salva.
+- **SSH** em terminal na aba, com senha salva, e janela de arquivos **SFTP** (enviar, baixar, permissões, editor com Ctrl+F).
+- **VNC** em aba (Ctrl+Alt+Del, área de transferência) e **páginas web** (HTTP/HTTPS) em aba.
+- Busca **Ctrl+K** para achar e abrir qualquer conexão; Conexão rápida para RDP, SSH, VNC e HTTP.
+- Credenciais da pasta que as conexões podem herdar, e **Excluídos recentemente** (restaura em até 30 dias).
 - Recursos RDP por conexão: área de transferência, unidades de disco, impressoras, combinações de teclas, sessão de console, som.
 - Pastas, favoritos, recentes, busca, conexão rápida, status online de cada host.
 - Senhas no **Gerenciador de Credenciais do Windows**, nunca em arquivo.

@@ -267,7 +267,8 @@ pub fn nav_row(ui: &mut Ui, icon: Icon, label: &str, indent: f32, selected: bool
             icons(SIZE_ICON),
             c().accent,
         );
-        let g = galley(ui, label, body(SIZE_BODY), rect.right() - x - 64.0);
+        // Room on the right for the row's status / count, "i" and pencil.
+        let g = galley(ui, label, body(SIZE_BODY), rect.right() - x - 100.0);
         p.galley(pos2(x + 28.0, cy - g.size().y / 2.0), g, c().text);
         focus_ring(ui, &resp, rect, RADIUS);
     }

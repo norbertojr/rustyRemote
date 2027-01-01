@@ -6,6 +6,10 @@ use std::{fs, io, path::PathBuf};
 pub enum Protocol {
     Rdp,
     Ssh,
+    /// Web page, opened in a tab (WebView2). The host says http:// or https://.
+    #[serde(alias = "Https")]
+    Http,
+    Vnc,
 }
 
 impl Protocol {
@@ -13,7 +17,13 @@ impl Protocol {
         match self {
             Protocol::Rdp => 3389,
             Protocol::Ssh => 22,
+            Protocol::Http => 80,
+            Protocol::Vnc => 5900,
         }
+    }
+
+    pub fn is_web(self) -> bool {
+        self == Protocol::Http
     }
 }
 
@@ -99,18 +109,60 @@ pub struct Node {
     /// Unix seconds of the last time it was opened; 0 = never. Feeds "Recentes".
     #[serde(default)]
     pub last_used: u64,
+    /// HTTP: the user chose to open this site even though its certificate is not trusted.
+    #[serde(default)]
+    pub trust_cert: bool,
+    /// Use the user, domain and password of the nearest folder above that has a user.
+    #[serde(default)]
+    pub inherit: bool,
+    /// Set by `Store::resolved`: whose saved password this connection uses.
+    #[serde(skip)]
+    pub cred: Option<u64>,
 }
 
 impl Node {
+    /// Id the saved password is kept under.
+    pub fn cred_id(&self) -> u64 {
+        self.cred.unwrap_or(self.id)
+    }
+
+    /// Address a web connection opens: the host as typed, with http:// when it has no scheme.
+    pub fn url(&self) -> String {
+        let h = self.host.trim();
+        if h.contains("://") {
+            h.to_string()
+        } else {
+            format!("http://{h}")
+        }
+    }
+
+    /// Host and port the online check knocks on; for web, read from the address.
+    // shortcut: a bare IPv6 address in a web address is not understood; parse [v6] if anyone needs it.
+    pub fn target(&self) -> (String, u16) {
+        if !self.protocol.is_web() {
+            return (self.host.trim().to_string(), self.port);
+        }
+        let url = self.url();
+        let (scheme, rest) = url.split_once("://").unwrap_or(("http", &url));
+        let auth = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let auth = auth.rsplit_once('@').map_or(auth, |(_, a)| a);
+        let usual = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+        match auth.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().unwrap_or(usual)),
+            None => (auth.to_string(), usual),
+        }
+    }
+
     /// Unsaved node for "Conexão rápida": `[user@]host[:port]`. `None` when there is no host.
     // shortcut: a bare IPv6 address is read as host:port; accept [v6]:port if anyone needs it.
     pub fn quick(input: &str, protocol: Protocol, id: u64) -> Option<Node> {
         let input = input.trim();
-        let (user, rest) = match input.rsplit_once('@') {
+        // A web address is kept whole: its scheme and port are read when it opens.
+        let (user, rest) = match input.rsplit_once('@').filter(|_| !protocol.is_web()) {
             Some((u, r)) => (u.trim(), r.trim()),
             None => ("", input),
         };
-        let (host, port) = match rest.rsplit_once(':') {
+        let (host, port) = match rest.rsplit_once(':').filter(|_| !protocol.is_web()) {
             Some((h, p)) => (h.trim(), p.trim().parse().ok()?),
             None => (rest, protocol.default_port()),
         };
@@ -136,6 +188,9 @@ impl Node {
             rdp: RdpOptions::default(),
             favorite: false,
             last_used: 0,
+            trust_cert: false,
+            inherit: false,
+            cred: None,
         })
     }
 }
@@ -145,6 +200,30 @@ impl Node {
 pub struct Bundle {
     pub nodes: Vec<Node>,
     pub passwords: Vec<(u64, String)>,
+}
+
+/// Days a deleted connection or folder waits in "Excluídos recentemente".
+pub const TRASH_DAYS: u64 = 30;
+
+/// A deleted node with everything under it; its saved passwords stay until it is purged.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Trashed {
+    /// Unix seconds.
+    pub deleted: u64,
+    pub root: u64,
+    /// Folder path it was in, for display (the folder may be gone by now).
+    pub folder: String,
+    pub nodes: Vec<Node>,
+}
+
+impl Trashed {
+    pub fn node(&self) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.id == self.root)
+    }
+
+    pub fn ids(&self) -> Vec<u64> {
+        self.nodes.iter().map(|n| n.id).collect()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -163,6 +242,9 @@ pub struct Store {
     /// UI language: English or Portuguese; `None` follows Windows.
     #[serde(default)]
     pub english: Option<bool>,
+    /// Newest first.
+    #[serde(default)]
+    pub trash: Vec<Trashed>,
 }
 
 impl Store {
@@ -215,6 +297,7 @@ impl Store {
     pub fn add(&mut self, parent: Option<u64>, is_folder: bool) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
+        let inherit = !is_folder && parent.is_some_and(|p| self.cred_folder(p).is_some());
         self.nodes.push(Node {
             id,
             parent,
@@ -234,6 +317,9 @@ impl Store {
             os: Os::default(),
             favorite: false,
             last_used: 0,
+            trust_cert: false,
+            inherit,
+            cred: None,
             rdp: RdpOptions::default(),
         });
         id
@@ -280,6 +366,22 @@ impl Store {
             Some(n)
         })
         .take(self.nodes.len())
+    }
+
+    /// Nearest folder from `id` up (itself included) that has a user: where inherited credentials come from.
+    pub fn cred_folder(&self, id: u64) -> Option<&Node> {
+        self.ancestry(id).find(|n| n.is_folder && !n.username.trim().is_empty())
+    }
+
+    /// Copy of a connection ready to connect: with `inherit`, the folder's user, domain and password.
+    pub fn resolved(&self, id: u64) -> Option<Node> {
+        let mut n = self.get(id)?.clone();
+        if let Some(f) = n.inherit.then(|| n.parent.and_then(|p| self.cred_folder(p))).flatten() {
+            n.username = f.username.clone();
+            n.domain = f.domain.clone();
+            n.cred = Some(f.id);
+        }
+        Some(n)
     }
 
     /// "Parent / Child" name of a folder.
@@ -329,8 +431,48 @@ impl Store {
         }
     }
 
-    /// Removes the node and all its descendants; returns the removed ids.
-    pub fn remove(&mut self, id: u64) -> Vec<u64> {
+    /// Moves the node and everything under it to the trash.
+    pub fn trash(&mut self, id: u64, now: u64) {
+        let folder = self
+            .get(id)
+            .and_then(|n| n.parent)
+            .map(|p| self.folder_path(p))
+            .unwrap_or_default();
+        let nodes = self.remove(id);
+        if !nodes.is_empty() {
+            self.trash.insert(0, Trashed { deleted: now, root: id, folder, nodes });
+        }
+    }
+
+    /// Puts a trashed entry back; it lands at the root when its folder no longer exists.
+    pub fn restore(&mut self, i: usize) {
+        if i >= self.trash.len() {
+            return;
+        }
+        let t = self.trash.remove(i);
+        let orphan = t
+            .node()
+            .and_then(|n| n.parent)
+            .is_some_and(|p| self.get(p).is_none());
+        for mut n in t.nodes {
+            if orphan && n.id == t.root {
+                n.parent = None;
+            }
+            self.nodes.push(n);
+        }
+    }
+
+    /// Drops entries older than TRASH_DAYS; returns their node ids so their passwords go too.
+    pub fn expire(&mut self, now: u64) -> Vec<u64> {
+        let (old, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.trash)
+            .into_iter()
+            .partition(|t| now.saturating_sub(t.deleted) >= TRASH_DAYS * 86_400);
+        self.trash = keep;
+        old.iter().flat_map(Trashed::ids).collect()
+    }
+
+    /// Removes the node and all its descendants from the tree; returns them.
+    fn remove(&mut self, id: u64) -> Vec<Node> {
         let mut removed = vec![id];
         let mut i = 0;
         while i < removed.len() {
@@ -343,14 +485,53 @@ impl Store {
             );
             i += 1;
         }
-        self.nodes.retain(|n| !removed.contains(&n.id));
-        removed
+        let (gone, keep) = std::mem::take(&mut self.nodes)
+            .into_iter()
+            .partition(|n| removed.contains(&n.id));
+        self.nodes = keep;
+        gone
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_credentials() {
+        let mut s = Store::default();
+        let top = s.add(None, true);
+        let sub = s.add(Some(top), true);
+        s.get_mut(top).unwrap().username = "admin".into();
+        s.get_mut(top).unwrap().domain = "LAB".into();
+        let c = s.add(Some(sub), false);
+        assert!(s.get(c).unwrap().inherit, "new connection under a folder with a user inherits");
+        let r = s.resolved(c).unwrap();
+        assert_eq!((r.username.as_str(), r.domain.as_str(), r.cred_id()), ("admin", "LAB", top));
+        s.get_mut(c).unwrap().inherit = false;
+        s.get_mut(c).unwrap().username = "me".into();
+        let r = s.resolved(c).unwrap();
+        assert_eq!((r.username.as_str(), r.cred_id()), ("me", c));
+    }
+
+    #[test]
+    fn trash_restore_and_expire() {
+        let mut s = Store::default();
+        let f = s.add(None, true);
+        let c = s.add(Some(f), false);
+        let other = s.add(None, false);
+        s.trash(c, 100);
+        s.trash(f, 200);
+        assert_eq!(s.nodes.len(), 1);
+        assert_eq!(s.trash[0].root, f);
+        // The connection comes back without its folder: it lands at the root.
+        s.restore(1);
+        assert_eq!(s.get(c).unwrap().parent, None);
+        s.trash(other, 300);
+        assert_eq!(s.expire(200 + TRASH_DAYS * 86_400), vec![f]);
+        assert_eq!(s.trash.len(), 1);
+        assert_eq!(s.trash[0].root, other);
+    }
 
     #[test]
     fn import_gets_fresh_ids_and_keeps_tree() {
@@ -413,7 +594,7 @@ mod tests {
         assert_eq!(s.get(d).unwrap().parent, Some(sub));
         assert!(d != c && s.get(d).unwrap().name.ends_with("(cópia)"));
         let gone_expected = [f, sub, c, d];
-        let mut gone = s.remove(f);
+        let mut gone: Vec<u64> = s.remove(f).iter().map(|n| n.id).collect();
         gone.sort();
         assert_eq!(gone, gone_expected.to_vec());
         let mut back: Store = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
@@ -460,5 +641,15 @@ mod tests {
         assert!(Node::quick("srv:abc", Protocol::Rdp, 1).is_none());
         assert!(Node::quick("user@", Protocol::Rdp, 1).is_none());
         assert!(Node::quick("  ", Protocol::Rdp, 1).is_none());
+        let mut w = Node::quick("router.local", Protocol::Http, 1).unwrap();
+        assert_eq!(w.url(), "http://router.local");
+        assert_eq!(w.target(), ("router.local".to_string(), 80));
+        w.host = " https://admin@10.0.0.1:8443/painel?x=1 ".into();
+        assert_eq!(w.url(), "https://admin@10.0.0.1:8443/painel?x=1");
+        assert_eq!(w.target(), ("10.0.0.1".to_string(), 8443));
+        w.host = "HTTPS://nas/".into();
+        assert_eq!(w.target(), ("nas".to_string(), 443));
+        let w = Node::quick("https://10.0.0.1:8443", Protocol::Http, 1).unwrap();
+        assert_eq!(w.url(), "https://10.0.0.1:8443");
     }
 }

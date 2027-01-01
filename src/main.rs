@@ -4,9 +4,13 @@ mod i18n;
 mod model;
 mod probe;
 mod rdp;
+mod sftp;
+mod smb;
 mod ssh;
 mod theme;
 mod update;
+mod vnc;
+mod web;
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, vec2};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
@@ -46,6 +50,24 @@ fn ago(then: u64, now: u64) -> String {
     }
 }
 
+/// Local date and time, "2026-12-28 20:59"; empty if Windows cannot convert it.
+fn date(secs: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // FILETIME counts 100 ns steps from 1601.
+    let t = (secs + 11_644_473_600) * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+    let (mut utc, mut loc) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: pointers to live stack values.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).is_ok() && SystemTimeToTzSpecificLocalTime(None, &utc, &mut loc).is_ok()
+    };
+    if !ok {
+        return String::new();
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", loc.wYear, loc.wMonth, loc.wDay, loc.wHour, loc.wMinute)
+}
+
 fn main() -> eframe::Result {
     // Must run first: Velopack calls the exe with install/update/uninstall hooks and applies a
     // downloaded update before the app starts.
@@ -70,9 +92,24 @@ fn main() -> eframe::Result {
     )
 }
 
+/// Connections inside a folder, subfolders included.
+fn host_count(store: &Store, folder: u64) -> usize {
+    store
+        .children(Some(folder))
+        .map(|c| {
+            if c.is_folder {
+                host_count(store, c.id)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 fn node_icon(n: &Node) -> Icon {
     match (n.is_folder, n.os) {
         (true, _) => Icon::Folder,
+        _ if n.protocol.is_web() => Icon::Globe,
         // Lucide has no brand logos: four tiles read as Windows, a terminal as Linux.
         (_, Os::Windows) => Icon::Grid2x2,
         (_, Os::Linux) => Icon::SquareTerminal,
@@ -83,12 +120,24 @@ fn keyring(id: u64) -> Option<keyring::Entry> {
     keyring::Entry::new(KEYRING_SERVICE, &id.to_string()).ok()
 }
 
+fn forget_passwords(ids: &[u64]) {
+    for &id in ids {
+        if let Some(e) = keyring(id) {
+            let _ = e.delete_credential();
+        }
+    }
+}
+
 enum Session {
     Home,
     Ssh(TerminalRuntime<ssh::SshInput>),
     Rdp(rdp::RdpSession),
     /// RDP waits for its first frame so it knows the tab rect.
     RdpPending(Node),
+    Web(web::WebTab),
+    /// Like RdpPending: the page is created once the tab rect is known.
+    WebPending(Node),
+    Vnc(vnc::VncTab, Node),
     Failed {
         node: Node,
         msg: String,
@@ -105,7 +154,30 @@ fn start(ctx: &egui::Context, node: Node) -> Session {
     match node.protocol {
         Protocol::Rdp => Session::RdpPending(node),
         Protocol::Ssh => spawn_ssh(ctx, node),
+        Protocol::Http => Session::WebPending(node),
+        Protocol::Vnc => {
+            let pw = keyring(node.cred_id()).and_then(|e| e.get_password().ok());
+            Session::Vnc(vnc::VncTab::connect(ctx, &node.host, node.port, &node.username, pw), node)
+        }
     }
+}
+
+/// The terminal widget's own labels (it ships them in English).
+fn term_label(s: &str) -> String {
+    match s {
+        "Copy" => tr("Copiar"),
+        "Paste" => tr("Colar"),
+        "Find..." => tr("Localizar…"),
+        "Previous Prompt" => tr("Comando anterior"),
+        "Next Prompt" => tr("Próximo comando"),
+        "Clear Scrollback" => tr("Limpar histórico da tela"),
+        "Search..." => tr("Pesquisar…"),
+        "Match case" => tr("Diferenciar maiúsculas"),
+        "Match whole word" => tr("Palavra inteira"),
+        "Use regular expression" => tr("Usar expressão regular"),
+        other => other,
+    }
+    .to_string()
 }
 
 fn spawn_ssh(ctx: &egui::Context, node: Node) -> Session {
@@ -129,14 +201,28 @@ fn spawn_ssh(ctx: &egui::Context, node: Node) -> Session {
     let ctx = ctx.clone();
     match PtyBackend::spawn_with_repaint(cfg, Box::new(move || ctx.request_repaint())) {
         Ok(pty) => {
-            let pw = keyring(node.id).and_then(|e| e.get_password().ok());
-            Session::Ssh(TerminalRuntime::new(ssh::SshInput::new(pty, pw)))
+            let pw = keyring(node.cred_id()).and_then(|e| e.get_password().ok());
+            let _ = egui_xterm::TRANSLATE.set(term_label);
+            let mut term = TerminalRuntime::new(ssh::SshInput::new(pty, pw));
+            term.config_mut().extra_menu = vec![tr("Arquivos (SFTP)").into()];
+            Session::Ssh(term)
         }
         Err(e) => Session::Failed {
             node,
             msg: trf("O ssh não iniciou: {}", e),
         },
     }
+}
+
+struct FilesWin {
+    uid: u64,
+    node: u64,
+    title: String,
+    panel: Box<sftp::Panel>,
+}
+
+fn files_id(uid: u64) -> egui::Id {
+    egui::Id::new(("sftp_win", uid))
 }
 
 struct Tab {
@@ -148,6 +234,8 @@ struct Tab {
 
 enum Action {
     Open(u64),
+    /// SFTP file browser tab for an SSH host.
+    Files(u64),
     /// Highlight in the list without opening the form.
     Select(u64),
     Edit(u64),
@@ -165,8 +253,11 @@ enum Action {
     ToggleTheme,
     Export,
     About,
+    Trash,
     Import,
     Delete(u64),
+    /// HTTP tab: open this site from now on even though its certificate is not trusted.
+    TrustCert(u64),
     New {
         folder: bool,
     },
@@ -195,14 +286,22 @@ struct App {
     rename_focus: bool,
     dock: DockState<Tab>,
     next_tab: u64,
+    /// SFTP file windows floating over the tabs, so the terminal stays usable behind them.
+    files: Vec<FilesWin>,
     status: String,
     /// Home quick-connect bar: typed target and protocol.
     quick: String,
-    quick_ssh: bool,
+    quick_proto: Protocol,
     home_collapsed: HashSet<String>,
     probe: probe::Prober,
     /// "Sobre" dialog open.
     about: bool,
+    /// "Excluídos recentemente" open, its search, and "delete all" waiting for a second click.
+    trash_open: bool,
+    trash_query: String,
+    trash_all: bool,
+    /// Ctrl+K search: typed text and highlighted row; `None` = closed.
+    palette: Option<(String, usize)>,
     updater: update::Updater,
     last_check: std::time::Instant,
 }
@@ -210,7 +309,12 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        let store = Store::load();
+        let mut store = Store::load();
+        let expired = store.expire(now());
+        if !expired.is_empty() {
+            forget_passwords(&expired);
+            let _ = store.save();
+        }
         let updater = update::Updater::new();
         if !store.auto_update_off {
             updater.check(&cc.egui_ctx);
@@ -247,12 +351,17 @@ impl App {
             rename_focus: false,
             dock: DockState::new(vec![home]),
             next_tab: HOME,
+            files: Vec::new(),
             status: String::new(),
             quick: String::new(),
-            quick_ssh: false,
+            quick_proto: Protocol::Rdp,
             home_collapsed: HashSet::new(),
             probe: probe::Prober::start(cc.egui_ctx.clone()),
             about: false,
+            trash_open: false,
+            trash_query: String::new(),
+            trash_all: false,
+            palette: None,
             updater,
             last_check: std::time::Instant::now(),
         }
@@ -270,6 +379,10 @@ impl App {
                 Action::Open(id) => {
                     self.flyout = false;
                     self.open(ctx, id);
+                }
+                Action::Files(id) => {
+                    self.flyout = false;
+                    self.open_files(ctx, id);
                 }
                 Action::Edit(id) => {
                     self.selected = Some(id);
@@ -324,6 +437,12 @@ impl App {
                         self.save();
                     }
                 }
+                Action::TrustCert(id) => {
+                    if let Some(n) = self.store.get_mut(id) {
+                        n.trust_cert = true;
+                        self.save();
+                    }
+                }
                 Action::Duplicate(id) => {
                     if let Some(new) = self.store.duplicate(id) {
                         // The copy keeps the saved password too.
@@ -339,6 +458,7 @@ impl App {
                 }
                 Action::Export => self.backup = Some(BackupDialog::new(None)),
                 Action::About => self.about = true,
+                Action::Trash => self.trash_open = true,
                 Action::Import => {
                     let file = rfd::FileDialog::new()
                         .set_title(tr("Importar conexões"))
@@ -385,12 +505,9 @@ impl App {
         self.save();
     }
 
+    /// To the trash: passwords stay until it is emptied or the entry expires.
     fn delete(&mut self, id: u64) {
-        for gone in self.store.remove(id) {
-            if let Some(e) = keyring(gone) {
-                let _ = e.delete_credential();
-            }
-        }
+        self.store.trash(id, now());
         self.selected = None;
         self.inspector = false;
         self.save();
@@ -443,7 +560,7 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, id: u64) {
-        let Some(node) = self.store.get(id).filter(|n| !n.is_folder).cloned() else {
+        let Some(node) = self.store.resolved(id).filter(|n| !n.is_folder) else {
             return;
         };
         let existing = self
@@ -468,6 +585,36 @@ impl App {
             session: start(ctx, node),
         };
         self.dock.push_to_focused_leaf(tab);
+    }
+
+    fn open_files(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(node) = self
+            .store
+            .resolved(id)
+            .filter(|n| !n.is_folder && !n.host.trim().is_empty())
+        else {
+            return;
+        };
+        // Already open: bring that window to the front.
+        if let Some(w) = self.files.iter().find(|w| w.node == id) {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, files_id(w.uid)));
+            return;
+        }
+        let pass = keyring(node.cred_id()).and_then(|e| e.get_password().ok());
+        self.next_tab += 1;
+        self.files.push(FilesWin {
+            uid: self.next_tab,
+            node: id,
+            title: with_icon(Icon::FolderSync, &format!("{} · SFTP", node.name)),
+            panel: Box::new(sftp::Panel::new(
+                ctx,
+                node.host.trim(),
+                node.port,
+                node.username.trim(),
+                pass,
+                node.cred_id(),
+            )),
+        });
     }
 
     /// Inline rename editor drawn in place of a row; `None` when this row is not being renamed.
@@ -528,23 +675,62 @@ impl App {
         if r.clicked() {
             actions.push(Action::Select(n.id));
         }
-        // Folders get a chevron at the right edge (same spot as top-level folders); pencil and "i" move left of it.
+        // Right edge: folders show chevron + host count, hosts show protocol + online dot.
+        // Pencil and "i" move left of whatever is drawn there.
+        let (cy, right) = (r.rect.center().y, r.rect.right());
+        let muted = theme::c().text_muted;
         let inset = if n.is_folder {
             let chevron = if open {
                 Icon::ChevronDown
             } else {
                 Icon::ChevronRight
             };
-            ui.painter().text(
-                egui::pos2(r.rect.right() - 14.0, r.rect.center().y),
+            let p = ui.painter();
+            p.text(
+                egui::pos2(right - 14.0, cy),
                 egui::Align2::CENTER_CENTER,
                 chevron.unicode(),
                 theme::icons(14.0),
-                theme::c().text_muted,
+                muted,
             );
-            28.0
+            p.text(
+                egui::pos2(right - 30.0, cy),
+                egui::Align2::RIGHT_CENTER,
+                host_count(&self.store, n.id).to_string(),
+                theme::body(theme::SIZE_SMALL),
+                muted,
+            );
+            48.0
         } else {
-            0.0
+            let proto = match n.protocol {
+                Protocol::Rdp => "RDP",
+                Protocol::Ssh => "SSH",
+                Protocol::Http => "HTTP",
+                Protocol::Vnc => "VNC",
+            };
+            ui.painter().text(
+                egui::pos2(right - 22.0, cy),
+                egui::Align2::RIGHT_CENTER,
+                proto,
+                theme::body(11.0),
+                muted,
+            );
+            if let Some(up) = self.probe.get(n.id) {
+                let (color, tip) = if up {
+                    (
+                        theme::c().success,
+                        trf("Online: porta {} respondeu", n.target().1),
+                    )
+                } else {
+                    (theme::c().danger, trf("Sem resposta na porta {}", n.target().1))
+                };
+                let center = egui::pos2(right - 12.0, cy);
+                ui.painter().circle_filled(center, 4.0, color);
+                let dot = egui::Rect::from_center_size(center, vec2(16.0, 16.0));
+                ui.interact(dot, r.id.with("status"), egui::Sense::hover())
+                    .on_hover_text(tip);
+            }
+            44.0
         };
         let edit_id = ui.make_persistent_id(("edit", n.id));
         if theme::row_action(
@@ -573,12 +759,51 @@ impl App {
             .filter(|c| !c.is_folder)
             .map(|c| c.id)
             .collect();
+        let cred = self.store.resolved(n.id);
         r.context_menu(|ui| {
             if n.is_folder {
                 folder_add_items(ui, n.id, &kids, actions);
             }
             if !n.is_folder && ui.button(with_icon(Icon::Play, tr("Conectar"))).clicked() {
                 actions.push(Action::Open(n.id));
+            }
+            if !n.is_folder
+                && n.protocol == Protocol::Ssh
+                && ui
+                    .button(with_icon(Icon::FolderSync, tr("Arquivos (SFTP)")))
+                    .clicked()
+            {
+                actions.push(Action::Files(n.id));
+            }
+            if !n.is_folder && n.protocol == Protocol::Rdp && !n.host.trim().is_empty() {
+                let host = n.host.trim();
+                ui.menu_button(
+                    with_icon(Icon::FolderOpen, tr("Abrir no Explorer (SMB)")),
+                    |ui| {
+                        let mut go = None;
+                        for share in ["C$", "D$"] {
+                            if ui.button(share).clicked() {
+                                go = Some(Some(share));
+                            }
+                        }
+                        if ui.button(tr("Todos os compartilhamentos")).clicked() {
+                            go = Some(None);
+                        }
+                        if let Some(share) = go {
+                            let c = cred.clone().unwrap_or_else(|| n.clone());
+                            let user = match c.domain.trim() {
+                                "" => c.username.trim().to_string(),
+                                d => format!(r"{d}\{}", c.username.trim()),
+                            };
+                            let pass = keyring(c.cred_id()).and_then(|e| e.get_password().ok());
+                            smb::open(host.to_string(), user, pass, share);
+                        }
+                        ui.separator();
+                        if ui.button(tr("Encerrar sessão SMB")).clicked() {
+                            smb::close(host);
+                        }
+                    },
+                );
             }
             if ui.button(with_icon(Icon::Pencil, tr("Editar"))).clicked() {
                 actions.push(Action::Edit(n.id));
@@ -618,7 +843,18 @@ impl App {
                     self.collapsed.insert(n.id);
                 }
                 if !self.collapsed.contains(&n.id) {
+                    let top = r.rect.bottom();
                     self.subtree(ui, n.id, indent + 16.0, actions);
+                    // Guide line under the folder icon, down to its last row.
+                    let x = r.rect.left() + 12.0 + indent + 8.0;
+                    let bottom = ui.cursor().top() - ui.spacing().item_spacing.y;
+                    if bottom > top {
+                        ui.painter().vline(
+                            x,
+                            top..=bottom,
+                            egui::Stroke::new(1.0, theme::c().border_strong),
+                        );
+                    }
                 }
             }
         }
@@ -672,6 +908,12 @@ impl App {
                                 .clicked()
                             {
                                 actions.push(Action::Import);
+                            }
+                            if ui
+                                .button(with_icon(Icon::Trash2, tr("Excluídos recentemente")))
+                                .clicked()
+                            {
+                                actions.push(Action::Trash);
                             }
                             ui.separator();
                             if ui
@@ -819,11 +1061,18 @@ impl App {
                             if r.clicked() && !self.collapsed.remove(&f.id) {
                                 self.collapsed.insert(f.id);
                             }
+                            ui.painter().text(
+                                egui::pos2(r.rect.right() - 30.0, r.rect.center().y),
+                                egui::Align2::RIGHT_CENTER,
+                                host_count(&self.store, f.id).to_string(),
+                                theme::body(theme::SIZE_SMALL),
+                                theme::c().text_muted,
+                            );
                             let edit_id = ui.make_persistent_id(("edit", f.id));
                             if theme::row_action(
                                 ui,
                                 r.rect,
-                                26.0,
+                                46.0,
                                 edit_id,
                                 Icon::Pencil,
                                 tr("Editar pasta"),
@@ -890,6 +1139,13 @@ impl App {
                         .map(|f| (Some(f.id), self.store.folder_path(f.id))),
                 )
                 .collect();
+        // Folder above with a user: what "Usar credenciais da pasta" would use.
+        let cred_from = self
+            .store
+            .get(id)
+            .and_then(|n| n.parent)
+            .and_then(|p| self.store.cred_folder(p))
+            .map(|f| f.name.clone());
         let Some(n) = self.store.get_mut(id) else {
             return;
         };
@@ -939,6 +1195,8 @@ impl App {
                     (true, _) => tr("Editar pasta"),
                     (_, Protocol::Rdp) => tr("Editar conexão RDP"),
                     (_, Protocol::Ssh) => tr("Editar conexão SSH"),
+                    (_, Protocol::Http) => tr("Editar página web"),
+                    (_, Protocol::Vnc) => tr("Editar conexão VNC"),
                 };
                 ui.label(RichText::new(title).font(theme::semibold(theme::SIZE_TITLE)));
             });
@@ -959,7 +1217,7 @@ impl App {
                                 }
                             });
                     });
-                    if !n.is_folder {
+                    if !n.is_folder && !n.protocol.is_web() {
                         theme::field(ui, tr("Sistema operacional"), |ui| {
                             let cur = (n.os == Os::Linux) as usize;
                             if let Some(i) = theme::segmented(ui, &["Windows", "Linux"], cur).filter(|&i| i != cur) {
@@ -972,15 +1230,29 @@ impl App {
                         changed |= ui.add(theme::text_input(&mut n.description).hint_text(tr("Opcional"))).changed()
                     });
                     if n.is_folder {
+                        theme::group_title(ui, tr("Credenciais da pasta"));
+                        theme::field(ui, tr("Usuário"), |ui| changed |= ui.add(theme::text_input(&mut n.username)).changed());
+                        theme::field(ui, tr("Domínio"), |ui| {
+                            changed |= ui.add(theme::text_input(&mut n.domain).hint_text(tr("Opcional"))).changed()
+                        });
+                        theme::field(ui, tr("Senha"), |ui| {
+                            pw_commit = ui.add(theme::text_input(&mut self.pw_buf).password(true)).lost_focus();
+                        });
+                        ui.label(
+                            RichText::new(tr("Conexões desta pasta e das subpastas podem usar estes dados: ligue “Usar credenciais da pasta” nelas. A senha fica no Gerenciador de Credenciais do Windows."))
+                                .font(theme::body(theme::SIZE_SMALL))
+                                .color(theme::c().text_muted),
+                        );
                         return;
                     }
 
                     theme::group_title(ui, tr("Conexão"));
                     theme::field(ui, tr("Protocolo"), |ui| {
-                        let cur = (n.protocol == Protocol::Ssh) as usize;
-                        if let Some(i) = theme::segmented(ui, &["RDP", "SSH"], cur).filter(|&i| i != cur) {
+                        const ALL: [Protocol; 4] = [Protocol::Rdp, Protocol::Ssh, Protocol::Vnc, Protocol::Http];
+                        let cur = ALL.iter().position(|&p| p == n.protocol).unwrap_or(0);
+                        if let Some(i) = theme::segmented(ui, &["RDP", "SSH", "VNC", "HTTP"], cur).filter(|&i| i != cur) {
                             let before = n.protocol;
-                            n.protocol = if i == 0 { Protocol::Rdp } else { Protocol::Ssh };
+                            n.protocol = ALL[i];
                             if n.port == before.default_port() {
                                 n.port = n.protocol.default_port();
                                 self.port_buf = n.port.to_string();
@@ -988,51 +1260,80 @@ impl App {
                             changed = true;
                         }
                     });
-                    ui.horizontal_top(|ui| {
-                        let port_w = 84.0;
-                        let host_w = ui.available_width() - port_w - ui.spacing().item_spacing.x;
-                        ui.vertical(|ui| {
-                            ui.set_width(host_w);
-                            theme::field(ui, tr("Host ou IP"), |ui| {
-                                changed |= ui.add(theme::text_input(&mut n.host).hint_text("10.0.0.5")).changed()
-                            });
+                    if n.protocol.is_web() {
+                        theme::field(ui, tr("Endereço"), |ui| {
+                            changed |= ui
+                                .add(theme::text_input(&mut n.host).hint_text("https://10.0.0.5:8443"))
+                                .changed()
                         });
-                        ui.vertical(|ui| {
-                            ui.set_width(port_w);
-                            theme::field(ui, tr("Porta"), |ui| {
-                                if ui.add(theme::text_input(&mut self.port_buf)).changed() {
-                                    if let Some(p) = self.port_buf.trim().parse::<u16>().ok().filter(|&p| p > 0) {
-                                        n.port = p;
-                                        changed = true;
+                    } else {
+                        ui.horizontal_top(|ui| {
+                            let port_w = 84.0;
+                            let host_w = ui.available_width() - port_w - ui.spacing().item_spacing.x;
+                            ui.vertical(|ui| {
+                                ui.set_width(host_w);
+                                theme::field(ui, tr("Host ou IP"), |ui| {
+                                    changed |= ui.add(theme::text_input(&mut n.host).hint_text("10.0.0.5")).changed()
+                                });
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(port_w);
+                                theme::field(ui, tr("Porta"), |ui| {
+                                    if ui.add(theme::text_input(&mut self.port_buf)).changed() {
+                                        if let Some(p) = self.port_buf.trim().parse::<u16>().ok().filter(|&p| p > 0) {
+                                            n.port = p;
+                                            changed = true;
+                                        }
                                     }
-                                }
+                                });
                             });
                         });
-                    });
-                    if self.port_buf.trim().parse::<u16>().ok().filter(|&p| p > 0).is_none() {
-                        ui.label(
-                            RichText::new(trf("Porta inválida: use 1 a 65535. Mantida em {}.", n.port))
-                                .font(theme::body(theme::SIZE_SMALL))
-                                .color(theme::c().danger),
-                        );
+                        if self.port_buf.trim().parse::<u16>().ok().filter(|&p| p > 0).is_none() {
+                            ui.label(
+                                RichText::new(trf("Porta inválida: use 1 a 65535. Mantida em {}.", n.port))
+                                    .font(theme::body(theme::SIZE_SMALL))
+                                    .color(theme::c().danger),
+                            );
+                        }
                     }
 
+                    if n.protocol.is_web() {
+                        ui.label(
+                            RichText::new(trf("Abre {} numa aba do rustyRemote.", n.url()))
+                                .font(theme::body(theme::SIZE_SMALL))
+                                .color(theme::c().text_muted),
+                        );
+                        return;
+                    }
                     theme::group_title(ui, tr("Credenciais"));
-                    theme::field(ui, tr("Usuário"), |ui| changed |= ui.add(theme::text_input(&mut n.username)).changed());
+                    if let Some(folder) = &cred_from {
+                        changed |= theme::toggle(
+                            ui,
+                            tr("Usar credenciais da pasta"),
+                            &trf("Usuário, domínio e senha vêm da pasta {}.", folder),
+                            &mut n.inherit,
+                        );
+                    }
+                    if !(n.inherit && cred_from.is_some()) {
+                    theme::field(ui, tr("Usuário"), |ui| {
+                        let hint = if n.protocol == Protocol::Vnc { tr("Só para Mac") } else { "" };
+                        changed |= ui.add(theme::text_input(&mut n.username).hint_text(hint)).changed()
+                    });
                     match n.protocol {
                         Protocol::Rdp => {
                             theme::field(ui, tr("Domínio"), |ui| {
                                 changed |= ui.add(theme::text_input(&mut n.domain).hint_text(tr("Opcional"))).changed()
                             });
                         }
-                        Protocol::Ssh => {}
+                        _ => {}
                     }
                     theme::field(ui, tr("Senha"), |ui| {
                         pw_commit = ui.add(theme::text_input(&mut self.pw_buf).password(true)).lost_focus();
                     });
                     let pw_hint = match n.protocol {
                         Protocol::Rdp => tr("A senha fica no Gerenciador de Credenciais do Windows, não no arquivo."),
-                        Protocol::Ssh => {
+                        Protocol::Vnc => tr("Senha do servidor VNC. Fica no Gerenciador de Credenciais do Windows."),
+                        _ => {
                             tr("Digitada automaticamente quando o SSH pedir (uma vez). Fica no Gerenciador de Credenciais do Windows.")
                         }
                     };
@@ -1041,6 +1342,7 @@ impl App {
                             .font(theme::body(theme::SIZE_SMALL))
                             .color(theme::c().text_muted),
                     );
+                    }
 
                     if n.protocol == Protocol::Rdp {
                         theme::group_title(ui, tr("Recursos"));
@@ -1194,6 +1496,211 @@ fn update_toast(
 }
 
 impl App {
+    /// Ctrl+K: type part of a name, address or folder, pick with the arrows, Enter connects.
+    fn palette_ui(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((query, sel)) = &mut self.palette else { return };
+        let q = query.trim().to_lowercase();
+        let store = &self.store;
+        let mut hits: Vec<(&Node, String)> = store
+            .nodes
+            .iter()
+            .filter(|n| !n.is_folder)
+            .map(|n| (n, n.parent.map(|p| store.folder_path(p)).unwrap_or_default()))
+            .filter(|(n, f)| q.is_empty() || [&n.name, &n.host, f].iter().any(|s| s.to_lowercase().contains(&q)))
+            .collect();
+        // Names that start with the text first, then the most recently used.
+        hits.sort_by_key(|(n, _)| (!n.name.to_lowercase().starts_with(&q), std::cmp::Reverse(n.last_used)));
+        let (up, down, enter, esc) = ctx.input_mut(|i| {
+            use egui::{Key, Modifiers as M};
+            (
+                i.consume_key(M::NONE, Key::ArrowUp),
+                i.consume_key(M::NONE, Key::ArrowDown),
+                i.consume_key(M::NONE, Key::Enter),
+                i.consume_key(M::NONE, Key::Escape),
+            )
+        });
+        let n = hits.len();
+        if n > 0 {
+            *sel = if down { (*sel + 1) % n } else if up { (*sel + n - 1) % n } else { (*sel).min(n - 1) };
+        }
+        let mut pick = enter.then(|| hits.get(*sel).map(|(n, _)| n.id)).flatten();
+        let c = theme::c();
+        let area = egui::Modal::default_area(egui::Id::new("palette")).anchor(egui::Align2::CENTER_TOP, vec2(0.0, 90.0));
+        let resp = egui::Modal::new(egui::Id::new("palette")).area(area).show(ctx, |ui| {
+            ui.set_width(640.0);
+            let r = ui.add(
+                theme::text_input(query)
+                    .hint_text(tr("Buscar conexão por nome, endereço ou pasta"))
+                    .desired_width(f32::INFINITY),
+            );
+            r.request_focus();
+            ui.add_space(6.0);
+            if hits.is_empty() {
+                ui.label(RichText::new(tr("Nada encontrado")).color(c.text_muted));
+            }
+            egui::ScrollArea::vertical().max_height(420.0).min_scrolled_height(0.0).show(ui, |ui| {
+                for (i, (node, folder)) in hits.iter().enumerate() {
+                    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
+                    let on = i == *sel;
+                    if on {
+                        ui.painter().rect_filled(row, theme::RADIUS, c.row_selected);
+                        if down || up {
+                            ui.scroll_to_rect(row, None);
+                        }
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(row, theme::RADIUS, c.row_hover);
+                    }
+                    if resp.clicked() {
+                        pick = Some(node.id);
+                    }
+                    let p = ui.painter();
+                    let y = row.center().y;
+                    let small = theme::body(theme::SIZE_SMALL);
+                    let badge = match node.protocol {
+                        Protocol::Rdp => "RDP",
+                        Protocol::Ssh => "SSH",
+                        Protocol::Http => "HTTP",
+                        Protocol::Vnc => "VNC",
+                    };
+                    p.text(egui::pos2(row.left() + 12.0, y), egui::Align2::LEFT_CENTER, badge, small.clone(), c.text_muted);
+                    let name = p.text(
+                        egui::pos2(row.left() + 70.0, y),
+                        egui::Align2::LEFT_CENTER,
+                        &node.name,
+                        theme::body(theme::SIZE_BODY),
+                        c.text,
+                    );
+                    p.text(egui::pos2(name.right() + 10.0, y), egui::Align2::LEFT_CENTER, folder, small.clone(), c.text_muted);
+                    let host = p.text(egui::pos2(row.right() - 12.0, y), egui::Align2::RIGHT_CENTER, &node.host, small, c.text_muted);
+                    if let Some(up) = self.probe.get(node.id) {
+                        let dot = if up { c.success } else { c.danger };
+                        p.circle_filled(egui::pos2(host.left() - 10.0, y), 4.0, dot);
+                    }
+                }
+            });
+        });
+        if let Some(id) = pick {
+            actions.push(Action::Open(id));
+            self.palette = None;
+        } else if esc || resp.should_close() {
+            self.palette = None;
+        }
+    }
+
+    fn trash_dialog(&mut self, ctx: &egui::Context) {
+        if !self.trash_open {
+            return;
+        }
+        let t_now = now();
+        let q = self.trash_query.trim().to_lowercase();
+        // (index, restore?) picked this frame.
+        let mut pick: Option<(usize, bool)> = None;
+        let (mut close, mut purge_all) = (false, false);
+        let link = |ui: &mut egui::Ui, text: &str, color: Color32| {
+            ui.add(egui::Button::new(RichText::new(text).color(color)).frame_when_inactive(false))
+                .clicked()
+        };
+        egui::Modal::new(egui::Id::new("trash-dialog")).show(ctx, |ui| {
+            ui.set_width(760.0);
+            ui.label(RichText::new(tr("Excluídos recentemente")).font(theme::semibold(theme::SIZE_TITLE)));
+            ui.label(
+                RichText::new(trf(
+                    "Conexões e pastas excluídas ficam aqui por {} dias. O que é restaurado volta para a pasta, com senha e configurações.",
+                    model::TRASH_DAYS,
+                ))
+                .color(theme::c().text_muted),
+            );
+            ui.add_space(8.0);
+            ui.add(
+                theme::text_input(&mut self.trash_query)
+                    .hint_text(tr("Buscar nome, endereço ou pasta"))
+                    .desired_width(360.0),
+            );
+            ui.add_space(8.0);
+            if self.store.trash.is_empty() {
+                ui.label(RichText::new(tr("Nada foi excluído.")).color(theme::c().text_muted));
+            } else {
+                egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(0.0).show(ui, |ui| {
+                    egui::Grid::new("trash-grid").num_columns(6).striped(true).spacing([18.0, 8.0]).show(ui, |ui| {
+                        for h in [tr("Nome"), tr("Endereço"), tr("Pasta"), tr("Excluído")] {
+                            ui.label(RichText::new(h).color(theme::c().text_muted));
+                        }
+                        ui.end_row();
+                        for (i, t) in self.store.trash.iter().enumerate() {
+                            let Some(n) = t.node() else { continue };
+                            let addr = if n.is_folder {
+                                trf("{} conexões", t.nodes.iter().filter(|c| !c.is_folder).count())
+                            } else {
+                                n.host.clone()
+                            };
+                            let folder = if t.folder.is_empty() { tr("(raiz)").to_string() } else { t.folder.clone() };
+                            if !q.is_empty() && ![&n.name, &addr, &folder].iter().any(|s| s.to_lowercase().contains(&q)) {
+                                continue;
+                            }
+                            ui.label(with_icon(node_icon(n), &n.name));
+                            ui.label(&addr);
+                            ui.add(egui::Label::new(&folder).truncate());
+                            let left = (model::TRASH_DAYS * 86_400).saturating_sub(t_now.saturating_sub(t.deleted)).div_ceil(86_400);
+                            ui.vertical(|ui| {
+                                ui.label(date(t.deleted));
+                                ui.label(
+                                    RichText::new(trf("{} dias restantes", left))
+                                        .font(theme::body(theme::SIZE_SMALL))
+                                        .color(theme::c().text_muted),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                if link(ui, tr("Restaurar"), theme::c().accent) {
+                                    pick = Some((i, true));
+                                }
+                                if link(ui, tr("Excluir definitivamente"), theme::c().danger) {
+                                    pick = Some((i, false));
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if !self.store.trash.is_empty() {
+                    let label = if self.trash_all { tr("Clique de novo para excluir tudo") } else { tr("Excluir tudo definitivamente") };
+                    if link(ui, label, theme::c().danger) {
+                        purge_all = self.trash_all;
+                        self.trash_all = true;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = theme::secondary_button(ui, None, tr("Fechar")).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape));
+                });
+            });
+        });
+        match pick {
+            Some((i, true)) => {
+                self.store.restore(i);
+                self.save();
+            }
+            Some((i, false)) => {
+                let t = self.store.trash.remove(i);
+                forget_passwords(&t.ids());
+                self.save();
+            }
+            None => {}
+        }
+        if purge_all {
+            let ids: Vec<u64> = self.store.trash.drain(..).flat_map(|t| t.ids()).collect();
+            forget_passwords(&ids);
+            self.trash_all = false;
+            self.save();
+        }
+        if close {
+            self.trash_open = false;
+            self.trash_all = false;
+        }
+    }
+
     fn about_dialog(&mut self, ctx: &egui::Context) {
         if !self.about {
             return;
@@ -1216,7 +1723,7 @@ impl App {
             });
             ui.add_space(8.0);
             ui.label(
-                RichText::new(tr("Conexões RDP e SSH em abas, feito em Rust + egui."))
+                RichText::new(tr("Conexões RDP, SSH, VNC e web em abas, feito em Rust + egui."))
                     .color(theme::c().text_muted),
             );
             ui.hyperlink_to(
@@ -1613,7 +2120,7 @@ fn dock_style(ui: &egui::Ui) -> Style {
 
 struct Viewer<'a> {
     quick: &'a mut String,
-    quick_ssh: &'a mut bool,
+    quick_proto: &'a mut Protocol,
     /// Titles of the Home sections the user folded.
     home_collapsed: &'a mut HashSet<String>,
     /// Node id for the next quick-connect tab.
@@ -1744,34 +2251,29 @@ impl Viewer<'_> {
         open
     }
 
-    /// "Conexão rápida": `[user@]host[:port]`, RDP/SSH, Conectar. Nothing is saved.
+    /// "Conexão rápida": `[user@]host[:port]` (a web address for HTTP), protocol, Conectar. Nothing is saved.
     fn quick_bar(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new(tr("Conexão rápida")).font(theme::semibold(theme::SIZE_TITLE)));
         ui.add_space(10.0);
         let mut go = false;
         ui.horizontal(|ui| {
-            let (seg_w, btn_w) = (140.0, 120.0);
+            let (seg_w, btn_w) = (250.0, 120.0);
             let gap = ui.spacing().item_spacing.x;
             let w = (ui.available_width() - seg_w - btn_w - 2.0 * gap).max(160.0);
-            let r = ui.add_sized(
-                [w, theme::CONTROL_H],
-                theme::text_input(self.quick).hint_text(tr("usuário@host:porta")),
-            );
+            let hint = if self.quick_proto.is_web() { "https://10.0.0.5:8443" } else { tr("usuário@host:porta") };
+            let r = ui.add_sized([w, theme::CONTROL_H], theme::text_input(self.quick).hint_text(hint));
             go |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.allocate_ui(vec2(seg_w, theme::CONTROL_H), |ui| {
-                if let Some(i) = theme::segmented(ui, &["RDP", "SSH"], *self.quick_ssh as usize) {
-                    *self.quick_ssh = i == 1;
+                const ALL: [Protocol; 4] = [Protocol::Rdp, Protocol::Ssh, Protocol::Vnc, Protocol::Http];
+                let cur = ALL.iter().position(|p| p == self.quick_proto).unwrap_or(0);
+                if let Some(i) = theme::segmented(ui, &["RDP", "SSH", "VNC", "HTTP"], cur) {
+                    *self.quick_proto = ALL[i];
                 }
             });
             go |= theme::primary_button_w(ui, Some(Icon::Play), tr("Conectar"), btn_w).clicked();
         });
         if go {
-            let proto = if *self.quick_ssh {
-                Protocol::Ssh
-            } else {
-                Protocol::Rdp
-            };
-            if let Some(n) = Node::quick(self.quick, proto, self.quick_id) {
+            if let Some(n) = Node::quick(self.quick, *self.quick_proto, self.quick_id) {
                 self.actions.push(Action::Quick(n));
                 self.quick.clear();
             }
@@ -1804,10 +2306,10 @@ impl Viewer<'_> {
                         let (color, tip) = if up {
                             (
                                 theme::c().success,
-                                trf("Online: porta {} respondeu", n.port),
+                                trf("Online: porta {} respondeu", n.target().1),
                             )
                         } else {
-                            (theme::c().danger, trf("Sem resposta na porta {}", n.port))
+                            (theme::c().danger, trf("Sem resposta na porta {}", n.target().1))
                         };
                         let center = egui::pos2(r.rect.right() - 18.0, r.rect.top() + 18.0);
                         ui.painter().circle_filled(center, 4.5, color);
@@ -1826,6 +2328,13 @@ impl Viewer<'_> {
                     r.context_menu(|ui| {
                         if ui.button(with_icon(Icon::Play, tr("Conectar"))).clicked() {
                             self.actions.push(Action::Open(n.id));
+                        }
+                        if n.protocol == Protocol::Ssh
+                            && ui
+                                .button(with_icon(Icon::FolderSync, tr("Arquivos (SFTP)")))
+                                .clicked()
+                        {
+                            self.actions.push(Action::Files(n.id));
                         }
                         if ui.button(with_icon(Icon::Pencil, tr("Editar"))).clicked() {
                             self.actions.push(Action::Edit(n.id));
@@ -1907,7 +2416,7 @@ impl TabViewer for Viewer<'_> {
         ]
         .map(|v| v.round() as i32);
         if let Session::RdpPending(n) = &tab.session {
-            let pw = keyring(n.id).and_then(|e| e.get_password().ok());
+            let pw = keyring(n.cred_id()).and_then(|e| e.get_password().ok());
             tab.session = match rdp::RdpSession::connect(
                 self.hwnd,
                 px,
@@ -1925,11 +2434,40 @@ impl TabViewer for Viewer<'_> {
                 },
             };
         }
+        // Web page sits under its toolbar (and the certificate warning, when there is one).
+        let bar_h = match &tab.session {
+            Session::Web(w) if w.cert_error() => 76.0,
+            _ => 36.0,
+        };
+        let page = egui::Rect::from_min_max(egui::pos2(r.min.x, r.min.y + bar_h), r.max);
+        let page_px = [
+            page.min.x * ppp,
+            page.min.y * ppp,
+            page.width() * ppp,
+            page.height() * ppp,
+        ]
+        .map(|v| v.round() as i32);
+        if let Session::WebPending(n) = &tab.session {
+            tab.session = match web::WebTab::connect(self.hwnd, page_px, &n.url(), n.trust_cert) {
+                Ok(w) => Session::Web(w),
+                Err(e) => Session::Failed {
+                    node: n.clone(),
+                    msg: trf("Não foi possível abrir a página: {}", e),
+                },
+            };
+        }
         let mut retry = None;
+        if let Session::Vnc(v, node) = &tab.session
+            && let Some(msg) = v.error()
+        {
+            tab.session = Session::Failed { node: node.clone(), msg };
+        }
         match &mut tab.session {
             Session::Home => self.home(ui),
             Session::Ssh(term) => {
-                term.show(ui);
+                if term.show(ui).extra_menu_clicked == Some(0) {
+                    self.actions.push(Action::Files(tab.node));
+                }
             }
             Session::Rdp(s) => match s.status() {
                 1 if !self.hide_rdp => {
@@ -1990,7 +2528,71 @@ impl TabViewer for Viewer<'_> {
                     retry = Some(node.clone());
                 }
             }
-            Session::RdpPending(_) => {}
+            Session::Web(w) => {
+                if w.tick() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                let url = w.url();
+                let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, page.min.y));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(6.0, 2.0))), |ui| {
+                    ui.horizontal(|ui| {
+                        if theme::icon_button(ui, Icon::ArrowLeft, tr("Voltar")).clicked() {
+                            w.back();
+                        }
+                        if theme::icon_button(ui, Icon::RefreshCw, tr("Recarregar")).clicked() {
+                            w.reload();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::icon_button(ui, Icon::ExternalLink, tr("Abrir no navegador")).clicked() {
+                                let _ = std::process::Command::new("explorer.exe").arg(&url).spawn();
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&url)
+                                        .font(theme::body(theme::SIZE_SMALL))
+                                        .color(theme::c().text_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                    if w.cert_error() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(Icon::TriangleAlert.unicode().to_string())
+                                    .font(theme::icons(16.0))
+                                    .color(theme::c().danger),
+                            );
+                            ui.label(tr("O certificado deste site não é confiável (autoassinado ou emitido para outro nome)."));
+                            if theme::secondary_button(ui, None, tr("Continuar mesmo assim")).clicked() {
+                                w.trust();
+                                self.actions.push(Action::TrustCert(tab.node));
+                            }
+                        });
+                    }
+                });
+                if self.hide_rdp {
+                    w.place(None);
+                } else {
+                    self.shown.insert(tab.uid);
+                    w.place(Some(page_px));
+                    let holes = self
+                        .holes
+                        .iter()
+                        .map(|h| h.intersect(page))
+                        .filter(|h| h.is_positive())
+                        .map(|h| {
+                            [h.min.x - page.min.x, h.min.y - page.min.y, h.width(), h.height()]
+                                .map(|v| (v * ppp).round() as i32)
+                        })
+                        .collect();
+                    w.set_holes(holes);
+                }
+                ui.allocate_rect(r, egui::Sense::hover());
+            }
+            Session::Vnc(v, _) => v.show(ui, r),
+            Session::RdpPending(_) | Session::WebPending(_) => {}
         }
         if let Some(node) = retry {
             tab.session = start(ui.ctx(), node);
@@ -2008,6 +2610,9 @@ impl eframe::App for App {
             take_focus(self.hwnd);
         }
         self.tab_keys(&ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            self.palette = Some(Default::default());
+        }
 
         if !ctx.egui_wants_keyboard_input() {
             if let Some(id) = self.selected {
@@ -2119,13 +2724,18 @@ impl eframe::App for App {
         let hide_rdp = self.confirm_delete.is_some()
             || self.backup.is_some()
             || self.about
+            || self.trash_open
+            || self.palette.is_some()
             || egui::Popup::is_any_open(&ctx);
         self.probe.set_targets(
             self.store
                 .nodes
                 .iter()
                 .filter(|n| !n.is_folder && !n.host.trim().is_empty())
-                .map(|n| (n.id, n.host.trim().to_string(), n.port))
+                .map(|n| {
+                    let (host, port) = n.target();
+                    (n.id, host, port)
+                })
                 .collect(),
         );
         // Checks again every hour, so a long-running app also gets the notice.
@@ -2135,6 +2745,25 @@ impl eframe::App for App {
         }
         ctx.request_repaint_after(UPDATE_EVERY);
         holes.extend(update_toast(&ctx, &self.updater, &mut self.status));
+        // SFTP windows: float over the tabs; closing one ends its connection.
+        let screen = ctx.content_rect();
+        self.files.retain_mut(|w| {
+            let mut open = true;
+            let shown = egui::Window::new(&w.title)
+                .id(files_id(w.uid))
+                .open(&mut open)
+                .default_size([screen.width() * 0.7, screen.height() * 0.7])
+                .pivot(egui::Align2::CENTER_CENTER)
+                .default_pos(screen.center())
+                .min_size([640.0, 360.0])
+                .resizable(true)
+                .collapsible(true)
+                .show(&ctx, |ui| w.panel.show(ui));
+            if let Some(r) = shown {
+                holes.push(r.response.rect);
+            }
+            open
+        });
         // Tooltips and menus can reach over a session, whose native window would cover them.
         let popups: Vec<egui::Rect> = ctx.memory(|m| {
             m.areas()
@@ -2151,7 +2780,7 @@ impl eframe::App for App {
         holes.extend(popups);
         let mut viewer = Viewer {
             quick: &mut self.quick,
-            quick_ssh: &mut self.quick_ssh,
+            quick_proto: &mut self.quick_proto,
             home_collapsed: &mut self.home_collapsed,
             quick_id: QUICK_BASE - self.next_tab,
             probe: &self.probe,
@@ -2226,15 +2855,20 @@ impl eframe::App for App {
         let shown = std::mem::take(&mut viewer.shown);
         actions.append(&mut viewer.actions);
         for (_, tab) in self.dock.iter_all_tabs_mut() {
-            if let Session::Rdp(s) = &tab.session {
-                if !shown.contains(&tab.uid) {
-                    s.place(None);
-                }
+            if shown.contains(&tab.uid) {
+                continue;
+            }
+            match &tab.session {
+                Session::Rdp(s) => s.place(None),
+                Session::Web(w) => w.place(None),
+                _ => {}
             }
         }
 
         self.backup_dialog(&ctx);
         self.about_dialog(&ctx);
+        self.trash_dialog(&ctx);
+        self.palette_ui(&ctx, &mut actions);
 
         if let Some(id) = self.confirm_delete {
             let (name, folder) = self
@@ -2243,9 +2877,9 @@ impl eframe::App for App {
                 .map(|n| (n.name.clone(), n.is_folder))
                 .unwrap_or_default();
             let body = if folder {
-                tr("A pasta e tudo dentro dela serão removidos.")
+                tr("A pasta e tudo dentro dela vão para Excluídos recentemente.")
             } else {
-                tr("A conexão e a senha salva serão removidas.")
+                tr("A conexão vai para Excluídos recentemente.")
             };
             egui::Modal::new(egui::Id::unique("confirm-delete")).show(&ctx, |ui| {
                 ui.set_width(360.0);
@@ -2275,6 +2909,13 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn date_format() {
+        let d = super::date(1_798_000_000);
+        assert_eq!(d.len(), 16, "{d}");
+        assert!(d.starts_with("2026-12-"), "{d}");
+    }
+
     #[test]
     fn ago_labels() {
         let t = 1_000_000;

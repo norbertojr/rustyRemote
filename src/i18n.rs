@@ -48,6 +48,8 @@ mod tests {
             include_str!("backup.rs"),
             include_str!("model.rs"),
             include_str!("update.rs"),
+            include_str!("sftp.rs"),
+            include_str!("vnc.rs"),
         ] {
             for call in ["tr(", "trf("] {
                 for (at, _) in src.match_indices(call) {
